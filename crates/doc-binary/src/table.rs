@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use craft_wordmodel::Rgb;
-use craft_wordmodel::para::Paragraph;
-use craft_wordmodel::props::{Align, Borders, CellProps, HeightRule, RowProps, TableProps, VAlign, VMerge};
+use craft_wordmodel::para::{Anchor, FloatAlign, Paragraph};
+use craft_wordmodel::props::{Align, Borders, CellProps, HeightRule, RowProps, TableFloat, TableProps, VAlign, VMerge};
 use craft_wordmodel::table::{Cell, Row, Table};
 use craft_wordmodel::{Block, Blocks, para_block};
 
@@ -44,6 +44,23 @@ const T_VERT_ALIGN: u16 = 0xD62C;
 const T_SET_SHD: u16 = 0xD62D;
 const T_CANT_SPLIT: u16 = 0x3466;
 const T_CELL_WIDTH: u16 = 0xD635;
+/// `sprmTCellPadding` / `sprmTCellPaddingDefault`: cell margins (CSSAOperand) of a range of
+/// cells, or of every cell of the row.
+const T_CELL_PADDING: u16 = 0xD632;
+const T_CELL_PADDING_DEFAULT: u16 = 0xD634;
+/// Word's cell margins when a row gives none (top, left, bottom, right; [MS-DOC]
+/// sprmTCellPaddingDefault): 108 twips at the sides.
+const DEFAULT_CELL_MARGINS: [f32; 4] = [0.0, 5.4, 0.0, 5.4];
+// Table position and wrapping ([MS-DOC] §2.6.5): the anchors, the offsets or alignments, the
+// distances from the text around it, and whether it may overlap other floating tables.
+const T_PC: u16 = 0x360D;
+const T_DXA_ABS: u16 = 0x940E;
+const T_DYA_ABS: u16 = 0x940F;
+const T_DXA_FROM_TEXT: u16 = 0x9410;
+const T_DYA_FROM_TEXT: u16 = 0x9411;
+const T_DXA_FROM_TEXT_RIGHT: u16 = 0x941E;
+const T_DYA_FROM_TEXT_BOTTOM: u16 = 0x941F;
+const T_NO_ALLOW_OVERLAP: u16 = 0x3465;
 
 /// Most grid columns we build from a `sprmTDefTable` (the model's own cap is 63; one more
 /// edge is fine but merged rows can sum spans slightly over, so clamp when assembling).
@@ -79,6 +96,12 @@ pub(crate) struct RowInfo {
     widths: Vec<(u8, f32)>,
     width_pcts: Vec<(u8, f32)>,
     valign: Vec<(u8, VAlign)>,
+    /// Where the row's table floats, from its position sprms; `None` in the text flow.
+    float: Option<TableFloat>,
+    /// The row's default cell margins by side (top, left, bottom, right), where it sets them.
+    margins: [Option<f32>; 4],
+    /// Per-cell margin overrides by side, keyed by (pre-merge) cell index.
+    cell_margins: Vec<(u8, [Option<f32>; 4])>,
 }
 
 /// Read the table context out of a paragraph mark's PAPX grpprl.
@@ -117,6 +140,140 @@ impl RowInfo {
     pub(crate) fn width_pct_of(&self, i: u8) -> Option<f32> {
         self.width_pcts.iter().rfind(|(k, _)| *k == i).map(|(_, w)| *w)
     }
+
+    /// Take `prl` when it is a cell padding sprm (`sprmTCellPaddingDefault`, `sprmTCellPadding`);
+    /// false for any other.
+    fn take_padding(&mut self, prl: &Prl) -> bool {
+        match prl.op {
+            T_CELL_PADDING_DEFAULT => {
+                if let Some((_, _, sides)) = cssa(prl.operand) {
+                    overlay(&mut self.margins, sides);
+                }
+            }
+            T_CELL_PADDING => {
+                if let Some((a, b, sides)) = cssa(prl.operand) {
+                    for c in a..b.min(MAX_COLS as u8) {
+                        match self.cell_margins.iter_mut().find(|(k, _)| *k == c) {
+                            Some((_, m)) => overlay(m, sides),
+                            None => self.cell_margins.push((c, sides)),
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The row's default cell margins with Word's for the sides it leaves alone; `None` when it
+    /// sets none.
+    fn default_margins(&self) -> Option<[f32; 4]> {
+        self.margins.iter().any(Option::is_some).then(|| std::array::from_fn(|i| self.margins[i].unwrap_or(DEFAULT_CELL_MARGINS[i])))
+    }
+}
+
+/// A CSSAOperand (cb, then a CSSA: itcFirst, itcLim, grfbrc, ftsWidth, wWidth): the cells it
+/// covers, and the margin it gives each side its grfbrc names (top, left, bottom, right). Twips
+/// (ftsDxa) or none (ftsNil, zero); any other unit gives nothing.
+fn cssa(operand: &[u8]) -> Option<(u8, u8, [Option<f32>; 4])> {
+    let [_, first, lim, grfbrc, fts, w0, w1, ..] = *operand else { return None };
+    let v = match fts {
+        0 => 0.0,
+        3 => (u16::from_le_bytes([w0, w1]) as f32 / 20.0).clamp(0.0, 1584.0),
+        _ => return None,
+    };
+    // fbrcTop, fbrcLeft, fbrcBottom, fbrcRight.
+    Some((first, lim, std::array::from_fn(|i| (grfbrc & (1 << i) != 0).then_some(v))))
+}
+
+/// `sides` laid over `onto`, side by side.
+fn overlay(onto: &mut [Option<f32>; 4], sides: [Option<f32>; 4]) {
+    for (o, s) in onto.iter_mut().zip(sides) {
+        if s.is_some() {
+            *o = s;
+        }
+    }
+}
+
+/// A row's table position sprms as stored, before they are turned into a [`TableFloat`].
+#[derive(Default)]
+struct Position {
+    /// `sprmTPc`'s PositionCodeOperand.
+    pc: Option<u8>,
+    /// `sprmTDxaAbs` / `sprmTDyaAbs`, XAS_plusOne / YAS_plusOne.
+    x: Option<i16>,
+    y: Option<i16>,
+    /// Distances from text, twips: left, top, right, bottom.
+    dist: [Option<u16>; 4],
+    no_overlap: bool,
+}
+
+impl Position {
+    /// Take `prl` when it is a table position sprm; false for any other.
+    fn take(&mut self, prl: &Prl) -> bool {
+        match prl.op {
+            T_PC => self.pc = prl.operand.first().copied(),
+            T_DXA_ABS => self.x = s16(prl),
+            T_DYA_ABS => self.y = s16(prl),
+            T_DXA_FROM_TEXT => self.dist[0] = u16_of(prl),
+            T_DYA_FROM_TEXT => self.dist[1] = u16_of(prl),
+            T_DXA_FROM_TEXT_RIGHT => self.dist[2] = u16_of(prl),
+            T_DYA_FROM_TEXT_BOTTOM => self.dist[3] = u16_of(prl),
+            T_NO_ALLOW_OVERLAP => self.no_overlap = prl.operand.first().copied().unwrap_or(0) != 0,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The table's floating placement, or `None` when the sprms leave it in the text flow: no
+    /// anchor (`sprmTPc` absent, or "none" on both axes) and the default offsets (left-aligned,
+    /// inline). Anchors default to the top margin and the column ([MS-DOC] sprmTPc); an offset
+    /// is stored one more than its twips, a few values naming an alignment instead.
+    fn float(&self) -> Option<TableFloat> {
+        let (pc_vert, pc_horz) = self.pc.map_or((3, 3), |pc| ((pc >> 4) & 3, (pc >> 6) & 3));
+        let anchored = pc_vert != 3 || pc_horz != 3;
+        let (x, y) = (self.x.unwrap_or(0), self.y.unwrap_or(0));
+        if !anchored && x == 0 && y == 0 {
+            return None;
+        }
+        let pt = |v: i16| ((v as f32 - 1.0) / 20.0).clamp(-1584.0, 1584.0);
+        let (x, h_align) = match x {
+            0 => (0.0, Some(FloatAlign::Start)),
+            -4 => (0.0, Some(FloatAlign::Center)),
+            -8 => (0.0, Some(FloatAlign::End)),
+            -12 => (0.0, Some(FloatAlign::Inside)),
+            -16 => (0.0, Some(FloatAlign::Outside)),
+            v => (pt(v), None),
+        };
+        // 0 is "inline": no alignment, no offset from the anchor.
+        let (y, v_align) = match y {
+            0 => (0.0, None),
+            -4 => (0.0, Some(FloatAlign::Start)),
+            -8 => (0.0, Some(FloatAlign::Center)),
+            -12 => (0.0, Some(FloatAlign::End)),
+            -16 => (0.0, Some(FloatAlign::Inside)),
+            -20 => (0.0, Some(FloatAlign::Outside)),
+            v => (pt(v), None),
+        };
+        Some(TableFloat {
+            h_rel: match pc_horz {
+                1 => Anchor::Margin,
+                2 => Anchor::Page,
+                _ => Anchor::Column,
+            },
+            v_rel: match pc_vert {
+                1 => Anchor::Page,
+                2 => Anchor::Paragraph,
+                _ => Anchor::Margin,
+            },
+            x,
+            y,
+            h_align,
+            v_align,
+            dist: self.dist.map(|d| (d.unwrap_or(0) as f32 / 20.0).clamp(0.0, 1584.0)),
+            overlap: !self.no_overlap,
+        })
+    }
 }
 
 /// Set cell `c`'s override to `v`, replacing an earlier one: one slot per cell, however often
@@ -132,7 +289,11 @@ pub(crate) fn decode(papx: &[u8]) -> RowInfo {
     let mut r = RowInfo::default();
     let mut gap_half: Option<i16> = None;
     let mut dxa_left: Option<i16> = None;
+    let mut pos = Position::default();
     for prl in sprm::iter(papx) {
+        if pos.take(&prl) || r.take_padding(&prl) {
+            continue;
+        }
         // The membership sprms are paragraph sprms (sgc 1); the rest here are table sprms
         // (sgc 5), so match opcodes directly.
         match prl.op {
@@ -260,6 +421,7 @@ pub(crate) fn decode(papx: &[u8]) -> RowInfo {
         let gap = gap_half.unwrap_or(0) as f32 / 20.0;
         r.indent = Some(((l as f32 / 20.0) - gap).clamp(-1584.0, 1584.0));
     }
+    r.float = pos.float();
     r
 }
 
@@ -277,7 +439,9 @@ pub(crate) struct ParaOut {
 /// no text is lost.
 pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
     let mut out: Blocks = Vec::new();
-    let mut rows: Vec<Row> = Vec::new();
+    // The rows read so far, each with its row-end mark's table context. They are built when
+    // the table ends, once every row's cell edges are known (see [`shared_grid`]).
+    let mut rows: Vec<(Vec<Cell>, Box<RowInfo>)> = Vec::new();
     let mut cells: Vec<Cell> = Vec::new();
     let mut cell: Blocks = Vec::new();
     let mut grid: Vec<f32> = Vec::new();
@@ -292,7 +456,21 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
         }
         cells.push(Cell { props: CellProps { span: 1, ..Default::default() }, blocks, controls: Default::default() });
     }
-    fn build_row(mut cells: Vec<Cell>, info: &RowInfo) -> Row {
+    /// Row `cells` with `info`'s properties. `at` gives the grid column of each of the row's cell
+    /// edges in a table grid `cols` columns wide: each cell then spans the columns between its
+    /// edges, and the columns before the first and after the last are left empty. Without it
+    /// each cell takes one column.
+    fn build_row(mut cells: Vec<Cell>, info: &RowInfo, at: Option<&[usize]>, cols: usize) -> Row {
+        let (mut grid_before, mut grid_after) = (0, 0);
+        if let Some(at) = at.filter(|at| at.len() == cells.len() + 1)
+            && let (Some(&first), Some(&last)) = (at.first(), at.last())
+        {
+            for (c, w) in cells.iter_mut().zip(at.windows(2)) {
+                c.props.span = w[1].saturating_sub(w[0]).clamp(1, MAX_COLS) as u32;
+            }
+            grid_before = first.min(MAX_COLS) as u32;
+            grid_after = cols.saturating_sub(last).min(MAX_COLS) as u32;
+        }
         // Per-cell overrides first (sprm cell indices count pre-merge cells), then merges.
         for (i, c) in cells.iter_mut().enumerate() {
             let i = i as u8;
@@ -311,14 +489,18 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
             if let Some((_, v)) = info.valign.iter().rfind(|(k, _)| *k == i) {
                 c.props.valign = Some(*v);
             }
+            if let Some((_, m)) = info.cell_margins.iter().find(|(k, _)| *k == i) {
+                c.props.partial_margins = Some(*m);
+            }
         }
         for &(a, b) in info.merges.iter().take(MAX_COLS) {
             let a = a as usize;
             let b = (b as usize).min(cells.len());
             if a < b && b <= cells.len() && b - a > 1 {
+                let span: u32 = cells[a..b].iter().map(|c| c.props.span).sum();
                 let removed: Vec<Cell> = cells.drain(a + 1..b).collect();
                 if let Some(first) = cells.get_mut(a) {
-                    first.props.span = ((b - a) as u32).min(63);
+                    first.props.span = span.min(63);
                     for c in removed {
                         first.blocks.extend(c.blocks.into_iter().filter(|x| x.as_para().is_none_or(|p| !p.is_empty())));
                     }
@@ -334,43 +516,72 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
                 height_rule: info.height_rule,
                 header: info.header,
                 cant_split: info.cant_split,
+                grid_before,
+                grid_after,
                 ..Default::default()
             },
             cells,
             controls: Default::default(),
         }
     }
-    fn flush_table(out: &mut Blocks, rows: &mut Vec<Row>, cells: &mut Vec<Cell>, cell: &mut Blocks, grid: &[f32], props: &TableProps, nested: bool) {
+    fn flush_table(
+        out: &mut Blocks,
+        rows: &mut Vec<(Vec<Cell>, Box<RowInfo>)>,
+        cells: &mut Vec<Cell>,
+        cell: &mut Blocks,
+        first_grid: &[f32],
+        props: &TableProps,
+        nested: bool,
+    ) {
         if !cells.is_empty() || !cell.is_empty() {
             flush_cell(cells, cell);
-            // A stray trailing row (no TTP of its own): size its cells from the grid.
-            let mut stray = build_row(std::mem::take(cells), &RowInfo::default());
-            for (i, c) in stray.cells.iter_mut().enumerate() {
-                if c.props.width.is_none() && c.props.span == 1 {
-                    c.props.width = grid.get(i).copied();
-                }
-            }
-            rows.push(stray);
+            // A stray trailing row (no TTP of its own), sized from the grid below.
+            rows.push((std::mem::take(cells), Box::default()));
         }
         if rows.is_empty() {
             return;
         }
         if nested {
             // Unclosed or nested deeper than we model: keep the text, drop the table shape.
-            for r in rows.iter() {
-                for c in &r.cells {
+            for (cells, _) in rows.iter() {
+                for c in cells {
                     out.extend(c.blocks.iter().cloned());
                 }
             }
-        } else {
-            out.push(Arc::new(Block::Table(Table {
-                props: props.clone(),
-                grid: grid.to_vec(),
-                rows: std::mem::take(rows),
-                controls: Default::default(),
-            })));
+            rows.clear();
+            return;
         }
-        rows.clear();
+        let mut props = props.clone();
+        let (grid, at) = match shared_grid(rows) {
+            Some((edges, at)) => {
+                // The indent is the row that gave it; a row reaching further left moves the
+                // table's edge out with it.
+                if let Some(indent) = props.indent.as_mut()
+                    && let Some(origin) = rows.iter().find(|(_, info)| info.indent.is_some()).and_then(|(_, info)| info.edges.first())
+                    && let Some(left) = edges.first()
+                {
+                    *indent = (*indent + (left - origin).min(0.0)).clamp(-1584.0, 1584.0);
+                }
+                (edges.windows(2).map(|w| w[1] - w[0]).collect::<Vec<f32>>(), at)
+            }
+            None => (first_grid.to_vec(), vec![None; rows.len()]),
+        };
+        let built = rows
+            .drain(..)
+            .zip(at)
+            .map(|((cells, info), at)| {
+                let mut row = build_row(cells, &info, at.as_deref(), grid.len());
+                if !info.ttp {
+                    for (i, c) in row.cells.iter_mut().enumerate() {
+                        if c.props.width.is_none() && c.props.span == 1 {
+                            c.props.width = grid.get(i).copied();
+                        }
+                    }
+                }
+                row
+            })
+            .collect();
+        out.push(Arc::new(Block::Table(Table { props, grid, rows: built, controls: Default::default() })));
     }
 
     for p in paras {
@@ -428,8 +639,13 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
                 flush_cell(&mut cells, &mut cell);
             }
             if info.ttp {
-                let row = build_row(std::mem::take(&mut cells), &info);
-                rows.push(row);
+                // A floating table's position is its first row's (Word starts another table
+                // where it changes; the rows here stay together).
+                if rows.is_empty() {
+                    props.float = info.float;
+                    props.cell_margins = info.default_margins();
+                }
+                rows.push((std::mem::take(&mut cells), info));
             }
         } else {
             cell.push(para_block(p.para));
@@ -439,6 +655,35 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
         flush_table(&mut out, &mut rows, &mut cells, &mut cell, &grid, &props, depth_seen > 1);
     }
     out
+}
+
+/// The grid of a table whose rows each have their own cell edges (`sprmTDefTable` defines them
+/// per row, [MS-DOC] §2.4.3; a row with a merged or split cell has edges the others lack): every
+/// edge any row has, left to right, and for each row the grid column of each of its edges. Rows
+/// sharing their edges give the grid they always had, a column per cell. A row without edges, or
+/// with another count than its cells and one, gets `None` and keeps a column per cell. `None` for
+/// the table when a row's edges don't go strictly left to right (a zero-width cell has a column
+/// of its own in the first row's grid) or there would be more columns than the model holds: it
+/// then keeps its first row's columns.
+fn shared_grid(rows: &[(Vec<Cell>, Box<RowInfo>)]) -> Option<(Vec<f32>, Vec<Option<Vec<usize>>>)> {
+    let mut edges: Vec<f32> = Vec::new();
+    for (_, info) in rows {
+        if info.edges.windows(2).any(|w| w[1] <= w[0]) {
+            return None;
+        }
+        edges.extend_from_slice(&info.edges);
+    }
+    edges.sort_by(f32::total_cmp);
+    // Edges are whole twips over 20, so the same edge is the same float.
+    edges.dedup();
+    if edges.len() < 2 || edges.len() > MAX_COLS + 1 {
+        return None;
+    }
+    let at = rows
+        .iter()
+        .map(|(cells, info)| (info.edges.len() == cells.len() + 1).then(|| info.edges.iter().map(|e| edges.partition_point(|x| x < e)).collect()))
+        .collect();
+    Some((edges, at))
 }
 
 /// Cell-edge positions (points) from a `sprmTDefTable` operand: cb u16, itcMac u8, then

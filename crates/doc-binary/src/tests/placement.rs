@@ -6,8 +6,12 @@
 //! their properties in the Data stream and fell apart; narrow columns and cells wrapped lines
 //! Word keeps whole. All fixtures are built here from [MS-DOC].
 
-use super::{RichSpec, StructSpec, grpprl, rich_doc, struct_doc, t_def_edges};
+use proptest::prelude::*;
+
+use super::{RichSpec, StructSpec, grpprl, rich_doc, sprm_cb, struct_doc, t_def_edges};
 use crate::read;
+use craft_wordmodel::para::{Anchor, FloatAlign};
+use craft_wordmodel::table::Table;
 
 /// `sprmPFInTable`, `sprmPItap` 1: a paragraph or cell mark in a table.
 fn in_table() -> Vec<u8> {
@@ -36,6 +40,80 @@ fn doc_of(text: &'static str, papx: Vec<(u32, Vec<u8>)>, sepx: Vec<u8>, data: Ve
         data_stream: data,
     };
     read(&struct_doc(&spec)).expect("opens")
+}
+
+/// A two-cell table, its row-end mark carrying `extra`, then a paragraph.
+const ONE_ROW: &str = "a\u{7}b\u{7}\u{7}tail\r";
+
+fn one_row_table(extra: Vec<u8>) -> Table {
+    let doc = doc_of(
+        ONE_ROW,
+        vec![(0, in_table()), (4, row_end([t_def_edges(&[0, 1440, 2880]), extra].concat())), (5, Vec::new())],
+        Vec::new(),
+        Vec::new(),
+    );
+    doc.body.iter().find_map(|b| b.as_table()).expect("table").clone()
+}
+
+/// The width of grid columns `from..from + n`.
+fn grid_width(t: &Table, from: usize, n: u32) -> f32 {
+    t.grid.iter().skip(from).take(n as usize).sum()
+}
+
+#[test]
+fn a_table_positioned_on_the_page_floats() {
+    // The margin page number of a footer: anchored to the page on both axes (sprmTPc 0x90:
+    // pcVert 1, pcHorz 2), right and bottom aligned (the reserved -8 and -12), 187 twips from
+    // the text at its sides.
+    let t = one_row_table(grpprl(&[
+        (0x360D, &[0x90]),
+        (0x940E, &(-8i16).to_le_bytes()),
+        (0x940F, &(-12i16).to_le_bytes()),
+        (0x9410, &187u16.to_le_bytes()),
+        (0x941E, &187u16.to_le_bytes()),
+    ]));
+    let f = t.props.float.expect("floats");
+    assert_eq!((f.h_rel, f.v_rel), (Anchor::Page, Anchor::Page));
+    assert_eq!((f.h_align, f.v_align), (Some(FloatAlign::End), Some(FloatAlign::End)));
+    let [left, top, right, bottom] = f.dist;
+    assert!(left > 9.0 && right > 9.0 && top == 0.0 && bottom == 0.0, "distances {:?}", f.dist);
+
+    // Offsets are stored one more than their twips: 1441 is an inch from the margin, 241 a
+    // sixth of one below the paragraph (pcVert 2, pcHorz 1).
+    let t = one_row_table(grpprl(&[(0x360D, &[0x60]), (0x940E, &1441i16.to_le_bytes()), (0x940F, &241i16.to_le_bytes())]));
+    let f = t.props.float.expect("floats");
+    assert_eq!((f.h_rel, f.v_rel, f.h_align, f.v_align), (Anchor::Margin, Anchor::Paragraph, None, None));
+    assert_eq!((f.x, f.y), (72.0, 12.0));
+
+    // Without position sprms the table stays in the text.
+    assert_eq!(one_row_table(Vec::new()).props.float, None);
+}
+
+#[test]
+fn rows_with_their_own_cell_edges_share_one_grid() {
+    // Three rows of one table, each with its own sprmTDefTable: 0|2880|5760, 0|1440|5760, and a
+    // one-cell row from 1440 to 5760. Every cell keeps its own width in the grid all the edges
+    // make (72 + 72 + 144 pt), and the last row starts one column in.
+    let text = "a\u{7}b\u{7}\u{7}c\u{7}d\u{7}\u{7}e\u{7}\u{7}tail\r";
+    let papx = vec![
+        (0, in_table()),
+        (4, row_end(t_def_edges(&[0, 2880, 5760]))),
+        (5, in_table()),
+        (9, row_end(t_def_edges(&[0, 1440, 5760]))),
+        (10, in_table()),
+        (12, row_end(t_def_edges(&[1440, 5760]))),
+        (13, Vec::new()),
+    ];
+    let doc = doc_of(text, papx, Vec::new(), Vec::new());
+    let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    assert_eq!(t.grid, vec![72.0, 72.0, 144.0]);
+    let spans = |r: usize| t.rows[r].cells.iter().map(|c| c.span()).collect::<Vec<_>>();
+    assert_eq!((spans(0), spans(1), spans(2)), (vec![2, 1], vec![1, 2], vec![2]));
+    // Each cell is as wide as its own edges say.
+    assert_eq!((grid_width(t, 0, 2), grid_width(t, 2, 1)), (144.0, 144.0));
+    assert_eq!((grid_width(t, 0, 1), grid_width(t, 1, 2)), (72.0, 216.0));
+    assert_eq!((t.rows[2].props.grid_before, grid_width(t, 1, 2)), (1, 216.0));
+    assert_eq!(t.rows[0].props.grid_before, 0);
 }
 
 #[test]
@@ -90,6 +168,21 @@ fn a_huge_papx_that_points_nowhere_or_at_itself_is_harmless() {
 }
 
 #[test]
+fn cell_margins_come_from_the_rows_padding() {
+    // sprmTCellPaddingDefault: no margin at any side (two CSSAs, left and right, then top and
+    // bottom), and sprmTCellPadding giving the second cell 144 twips on the left.
+    let none = [sprm_cb(0xD634, &[0, 1, 0x0A, 3, 0, 0]), sprm_cb(0xD634, &[0, 1, 0x05, 3, 0, 0])].concat();
+    let t = one_row_table([none, sprm_cb(0xD632, &[1, 2, 0x02, 3, 144, 0])].concat());
+    assert_eq!(t.props.cell_margins, Some([0.0; 4]));
+    assert_eq!(t.rows[0].cells[0].props.partial_margins, None);
+    assert_eq!(t.rows[0].cells[1].props.partial_margins, Some([None, Some(7.2), None, None]));
+    // Word's own: 108 twips at the sides. A row naming only some sides keeps Word's for the rest.
+    let t = one_row_table(sprm_cb(0xD634, &[0, 1, 0x05, 3, 20, 0]));
+    assert_eq!(t.props.cell_margins, Some([1.0, 5.4, 1.0, 5.4]));
+    assert_eq!(one_row_table(Vec::new()).props.cell_margins, None);
+}
+
+#[test]
 fn columns_of_their_own_widths_keep_them() {
     // Two columns, not evenly spaced: 2160 twips then 6840, 360 between them, and a line.
     let col = |op: u16, i: u8, tw: u16| [op.to_le_bytes().as_slice(), &[i], &tw.to_le_bytes()].concat();
@@ -129,4 +222,65 @@ fn contextual_spacing_is_read_from_styles_and_paragraphs() {
     assert_eq!(list.para.contextual_spacing, Some(true));
     let plain = doc.body.last().and_then(|b| b.as_para()).expect("para");
     assert_eq!(plain.props.contextual_spacing, Some(false));
+}
+
+/// A document with each of the above: a floating table whose row-end properties are in the
+/// Data stream, its cell padding, and unequal columns.
+fn placement_doc() -> Vec<u8> {
+    let props = row_end(
+        [
+            t_def_edges(&[0, 1440, 2880]),
+            grpprl(&[(0x360D, &[0x90]), (0x940E, &(-8i16).to_le_bytes()), (0x940F, &(-12i16).to_le_bytes())]),
+            sprm_cb(0xD634, &[0, 1, 0x0A, 3, 0, 0]),
+            sprm_cb(0xD632, &[0, 1, 0x02, 3, 144, 0]),
+        ]
+        .concat(),
+    );
+    let mut data = vec![0u8; 8];
+    data.extend_from_slice(&(props.len() as i16).to_le_bytes());
+    data.extend_from_slice(&props);
+    let col = |op: u16, i: u8, tw: u16| [op.to_le_bytes().as_slice(), &[i], &tw.to_le_bytes()].concat();
+    let sepx = [grpprl(&[(0x500B, &1u16.to_le_bytes()), (0x3005, &[0])]), col(0xF203, 0, 2160), col(0xF204, 0, 360), col(0xF203, 1, 6840)].concat();
+    let spec = StructSpec {
+        text: ONE_ROW,
+        header_stories: vec![],
+        sections: vec![(ONE_ROW.chars().count() as u32, sepx)],
+        chpx_runs: vec![(0, Vec::new())],
+        papx_entries: vec![(0, 0, in_table()), (4, 0, grpprl(&[(0x6646, &8u32.to_le_bytes())])), (5, 0, Vec::new())],
+        plf_lst: Vec::new(),
+        plf_lfo: Vec::new(),
+        note_stories: vec![],
+        endnote_stories: vec![],
+        extra_pairs: Vec::new(),
+        data_stream: data,
+    };
+    struct_doc(&spec)
+}
+
+#[test]
+fn the_placement_fixture_reads_whole() {
+    let doc = read(&placement_doc()).expect("opens");
+    let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    assert!(t.props.float.is_some() && t.props.cell_margins.is_some() && t.rows[0].cells.len() == 2);
+    assert_eq!(doc.last_section.columns.widths.len(), 2);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn placement_truncated_never_panics(n in 0..8192usize) {
+        let f = placement_doc();
+        let _ = read(&f[..n.min(f.len())]);
+    }
+
+    #[test]
+    fn placement_flipped_never_panics(pos in 0..8192usize, bit in 0..8usize) {
+        let mut f = placement_doc();
+        let at = pos.min(f.len() - 1);
+        if let Some(b) = f.get_mut(at) {
+            *b ^= 1 << (bit & 7);
+        }
+        let _ = read(&f);
+    }
 }
