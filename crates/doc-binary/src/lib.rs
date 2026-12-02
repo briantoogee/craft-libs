@@ -166,6 +166,13 @@ const C_SYMBOL: u16 = 0x6A09;
 /// `sprmPIlvl` / `sprmPIlfo`: the paragraph's list level and list.
 const P_ILVL: u16 = 0x260A;
 const P_ILFO: u16 = 0x460B;
+/// `sprmPHugePapx`: the paragraph's properties are in the Data stream, at the operand's offset.
+const P_HUGE_PAPX: u16 = 0x6646;
+/// `sprmPIstd`: the paragraph style, for a PAPX whose own istd is left zero (a huge one's).
+const P_ISTD: u16 = 0x4600;
+/// Most `sprmPHugePapx` hops followed for one paragraph mark. Each `PrcData` may start with
+/// another one; Word never chains them, and a hostile file could loop.
+const MAX_HUGE_PAPX_HOPS: usize = 4;
 
 /// Errors from reading a Word 97-2003 binary file.
 #[derive(Debug, thiserror::Error, Clone, PartialEq)]
@@ -716,6 +723,7 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                 // querying at the mark's own FC finds that paragraph's properties.
                 let fc_mark = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
                 let (istd, papx) = ctx.papx_bins.papx(ctx.word, fc_mark);
+                let (istd, papx) = huge_papx(istd, papx, ctx.data, ctx.work);
                 // The Prm of the piece holding the mark adds its paragraph sprms after the PAPX's
                 // ([MS-DOC] §2.4.6.1, step 5), as Word 6/95's fast saves record a paragraph change.
                 let extra = prm_paragraph_sprms(ctx.pieces.piece_prm(cp), ctx.work);
@@ -1098,6 +1106,45 @@ struct FmtMemo<'a> {
     prm: u16,
     style: Option<String>,
     props: CharProps,
+}
+
+/// The PAPX grpprl and istd of a paragraph mark whose properties are too big for its FKP: there
+/// the grpprl's only Prl is a `sprmPHugePapx`, the istd zero, and the properties are the `PrcData`
+/// (cbGrpprl, then a grpprl) at the operand's offset in the Data stream, which replaces it
+/// ([MS-DOC] §2.6.2). Word writes them for table rows with many cells: the row's in-table and
+/// row-end marks and its table sprms are all in there. The style is then a `sprmPIstd` in that
+/// grpprl. Any other PAPX is returned as it is. A huge one that can't be read, or that the
+/// document's repeated-work budget can't pay for, leaves the paragraph without properties.
+fn huge_papx<'a>(istd: u16, papx: &'a [u8], data: &'a [u8], work: &Work) -> (u16, &'a [u8]) {
+    let mut grpprl = papx;
+    let mut hops = 0;
+    while let Some(first) = sprm::iter(grpprl).next().filter(|p| p.op == P_HUGE_PAPX) {
+        if hops == MAX_HUGE_PAPX_HOPS {
+            return (0, &[]);
+        }
+        hops += 1;
+        let next = first
+            .operand
+            .get(..4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+            .and_then(|at| {
+                let cb = data.get(at..at.checked_add(2)?).map(|b| i16::from_le_bytes([b[0], b[1]]))?;
+                // PrcData.cbGrpprl: at most 0x3FA2 ([MS-DOC] §2.9.210).
+                let cb = usize::try_from(cb).ok().filter(|&cb| cb <= 0x3FA2)?;
+                data.get(at + 2..at + 2 + cb)
+            })
+            .filter(|g| work.charge(g.len() as u64, Cost::Formatting));
+        match next {
+            Some(g) => grpprl = g,
+            None => return (0, &[]),
+        }
+    }
+    if hops == 0 {
+        return (istd, papx);
+    }
+    let istd =
+        sprm::iter(grpprl).filter(|p| p.op == P_ISTD).filter_map(|p| p.operand.get(..2)).last().map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    (istd, grpprl)
 }
 
 /// The paragraph and table sprms (sgc 1 and 5) of a piece's Prm, as Prls to append to a
