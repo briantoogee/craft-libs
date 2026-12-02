@@ -6,7 +6,7 @@
 //! their properties in the Data stream and fell apart; narrow columns and cells wrapped lines
 //! Word keeps whole. All fixtures are built here from [MS-DOC].
 
-use super::{StructSpec, grpprl, struct_doc, t_def_edges};
+use super::{RichSpec, StructSpec, grpprl, rich_doc, struct_doc, t_def_edges};
 use crate::read;
 
 /// `sprmPFInTable`, `sprmPItap` 1: a paragraph or cell mark in a table.
@@ -109,4 +109,24 @@ fn columns_of_their_own_widths_keep_them() {
     let doc = doc_of("text\r", vec![(0, Vec::new())], even, Vec::new());
     let c = &doc.last_section.columns;
     assert_eq!((c.count, c.space, c.widths.is_empty()), (2, 18.0, true));
+}
+
+#[test]
+fn contextual_spacing_is_read_from_styles_and_paragraphs() {
+    // Word's List Paragraph style: contextual spacing on, 10 pt after.
+    let spec = RichSpec {
+        text: "one\rtwo\rplain\r",
+        styles: vec![
+            (1, 0x0FFF, "Normal", Vec::new(), Vec::new()),
+            (1, 0, "List Paragraph", grpprl(&[(0x246D, &[0x01]), (0xA414, &200u16.to_le_bytes())]), Vec::new()),
+        ],
+        fonts: vec!["Times New Roman"],
+        chpx_runs: vec![(0, Vec::new())],
+        papx_entries: vec![(0, 1, Vec::new()), (8, 0, grpprl(&[(0x246D, &[0x00])]))],
+    };
+    let doc = read(&rich_doc(&spec)).expect("opens");
+    let list = doc.styles.styles.iter().find(|s| s.name == "List Paragraph").expect("style");
+    assert_eq!(list.para.contextual_spacing, Some(true));
+    let plain = doc.body.last().and_then(|b| b.as_para()).expect("para");
+    assert_eq!(plain.props.contextual_spacing, Some(false));
 }
