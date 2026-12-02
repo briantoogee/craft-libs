@@ -88,3 +88,25 @@ fn a_huge_papx_that_points_nowhere_or_at_itself_is_harmless() {
         assert!(all.contains('a') && all.contains('b') && all.contains("tail"), "text {all:?}");
     }
 }
+
+#[test]
+fn columns_of_their_own_widths_keep_them() {
+    // Two columns, not evenly spaced: 2160 twips then 6840, 360 between them, and a line.
+    let col = |op: u16, i: u8, tw: u16| [op.to_le_bytes().as_slice(), &[i], &tw.to_le_bytes()].concat();
+    let uneven = [
+        grpprl(&[(0x500B, &1u16.to_le_bytes()), (0x3005, &[0]), (0x900C, &720u16.to_le_bytes()), (0x3019, &[1])]),
+        col(0xF203, 0, 2160),
+        col(0xF204, 0, 360),
+        col(0xF203, 1, 6840),
+    ]
+    .concat();
+    let doc = doc_of("text\r", vec![(0, Vec::new())], uneven.clone(), Vec::new());
+    let c = &doc.last_section.columns;
+    assert_eq!((c.count, c.separator), (2, true));
+    assert_eq!(c.widths, vec![(108.0, 18.0), (342.0, 0.0)]);
+    // Evenly spaced (the default), the widths are left alone and the space between counts.
+    let even = [grpprl(&[(0x500B, &1u16.to_le_bytes()), (0x900C, &360u16.to_le_bytes())]), col(0xF203, 0, 2160), col(0xF203, 1, 6840)].concat();
+    let doc = doc_of("text\r", vec![(0, Vec::new())], even, Vec::new());
+    let c = &doc.last_section.columns;
+    assert_eq!((c.count, c.space, c.widths.is_empty()), (2, 18.0, true));
+}

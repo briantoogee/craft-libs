@@ -2,7 +2,7 @@
 //! the `Plcfhdd` stories of the header subdocument ([MS-DOC] §2.8.25, §2.9.244).
 
 use craft_wordmodel::section::NumFormat;
-use craft_wordmodel::section::{Columns, SectionProps, SectionStart};
+use craft_wordmodel::section::{SectionProps, SectionStart};
 
 use crate::fib::{Fib, pair};
 use crate::sprm::{self, Prl};
@@ -11,9 +11,14 @@ use crate::sprm::{self, Prl};
 const MAX_SECTIONS: usize = 1024;
 
 // Section sprms ([MS-DOC] §2.6.4).
+const S_DXA_COL_WIDTH: u16 = 0xF203; // sprmSDxaColWidth
+const S_DXA_COL_SPACING: u16 = 0xF204; // sprmSDxaColSpacing
+const S_EVENLY_SPACED: u16 = 0x3005; // sprmSFEvenlySpaced
 const S_BKC: u16 = 0x3009;
 const S_TITLE_PAGE: u16 = 0x300A; // sprmSFTitlePage
 const S_CCOLUMNS: u16 = 0x500B;
+const S_DXA_COLUMNS: u16 = 0x900C; // sprmSDxaColumns: the space between evenly spaced columns
+const S_LBETWEEN: u16 = 0x3019; // sprmSLBetween: a line between the columns
 const S_PGN_START: u16 = 0x300C; // sprmSPgnStart
 const S_ORIENTATION: u16 = 0x301D; // sprmSBOrientation
 const S_HDR_TOP: u16 = 0xB017;
@@ -25,6 +30,27 @@ const S_DXA_RIGHT: u16 = 0xB022;
 const S_DYA_TOP: u16 = 0x9023;
 const S_DYA_BOTTOM: u16 = 0x9024;
 const S_DXA_GUTTER: u16 = 0xB025;
+
+/// Columns of unequal widths as a Sepx gives them: `sprmSFEvenlySpaced` off, then a width
+/// (`sprmSDxaColWidth`) and a space after (`sprmSDxaColSpacing`) per column, by index.
+#[derive(Default)]
+struct ColumnSpec {
+    evenly: Option<bool>,
+    widths: Vec<(u8, f32)>,
+    spaces: Vec<(u8, f32)>,
+}
+
+impl ColumnSpec {
+    /// (width, space after) for each of `count` columns when they aren't evenly spaced and
+    /// every column has its width, as [MS-DOC] requires; otherwise empty (equal columns).
+    fn widths(&self, count: u32) -> Vec<(f32, f32)> {
+        if self.evenly != Some(false) || count < 2 {
+            return Vec::new();
+        }
+        let of = |v: &[(u8, f32)], i: u32| v.iter().rfind(|(k, _)| u32::from(*k) == i).map(|(_, w)| *w);
+        (0..count).map(|i| Some((of(&self.widths, i)?, of(&self.spaces, i).unwrap_or(0.0)))).collect::<Option<Vec<_>>>().unwrap_or_default()
+    }
+}
 
 /// One section: covers paragraphs up to (excluding) `end_cp`, with its properties.
 pub(crate) struct Section {
@@ -50,6 +76,7 @@ pub(crate) fn parse(word: &[u8], table: &[u8], fib: &Fib) -> Vec<Section> {
         let mut props = SectionProps::default();
         // Sepx: cb u16, then a grpprl of section sprms.
         let mut explicit_orient = false;
+        let mut cols = ColumnSpec::default();
         if let Some(grpprl) =
             word.get(fc_sepx as usize..).and_then(|sepx| sepx.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)).and_then(|cb| {
                 let at = (fc_sepx as usize).checked_add(2)?;
@@ -62,9 +89,10 @@ pub(crate) fn parse(word: &[u8], table: &[u8], fib: &Fib) -> Vec<Section> {
                 if prl.op == S_ORIENTATION && matches!(prl.operand.first(), Some(1 | 2)) {
                     explicit_orient = true;
                 }
-                apply_section(&mut props, &prl);
+                apply_section(&mut props, &prl, &mut cols);
             }
         }
+        props.columns.widths = cols.widths(props.columns.count);
         // Without an explicit orientation sprm, infer it from the page shape.
         if !explicit_orient {
             if props.page_w < props.page_h {
@@ -80,7 +108,7 @@ pub(crate) fn parse(word: &[u8], table: &[u8], fib: &Fib) -> Vec<Section> {
 
 /// Apply a section sprm to the model's section properties. All the measurement sprms here
 /// carry 16-bit twip operands ([MS-DOC] §2.6.4).
-fn apply_section(s: &mut SectionProps, prl: &Prl) {
+fn apply_section(s: &mut SectionProps, prl: &Prl, cols: &mut ColumnSpec) {
     let tw = |v: i32| (v as f32 / 20.0).clamp(0.0, 1584.0);
     let s16 = |prl: &Prl| -> Option<i16> {
         match prl.operand {
@@ -103,7 +131,27 @@ fn apply_section(s: &mut SectionProps, prl: &Prl) {
         S_TITLE_PAGE => s.title_page = prl.operand.first().is_some_and(|&v| v != 0),
         S_CCOLUMNS => {
             if let Some(c) = s16(prl) {
-                s.columns = Columns { count: (c as u32).saturating_add(1).min(44), ..Default::default() };
+                s.columns.count = (c as u32).saturating_add(1).min(44);
+            }
+        }
+        S_DXA_COLUMNS => {
+            if let Some(v) = prl.operand.get(..2) {
+                s.columns.space = tw(i32::from(u16::from_le_bytes([v[0], v[1]])));
+            }
+        }
+        S_LBETWEEN => s.columns.separator = prl.operand.first().is_some_and(|&v| v != 0),
+        S_EVENLY_SPACED => cols.evenly = prl.operand.first().map(|&v| v != 0),
+        // SDxaColWidthOperand / SDxaColSpacingOperand: iCol (at most 43), then twips.
+        S_DXA_COL_WIDTH | S_DXA_COL_SPACING => {
+            if let [i, w0, w1, ..] = prl.operand
+                && *i < 44
+            {
+                let v = tw(i32::from(u16::from_le_bytes([*w0, *w1])));
+                let slots = if prl.op == S_DXA_COL_WIDTH { &mut cols.widths } else { &mut cols.spaces };
+                match slots.iter_mut().find(|(k, _)| k == i) {
+                    Some(slot) => slot.1 = v,
+                    None => slots.push((*i, v)),
+                }
             }
         }
         S_PGN_START => {
