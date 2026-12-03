@@ -436,3 +436,51 @@ fn a_table_s_rows_place_it_from_their_left_edge() {
     let doc = doc_of(ONE_ROW, vec![(0, in_table()), (4, row_end(t_def_edges(&[-108, 1440, 2880]))), (5, Vec::new())], Vec::new(), Vec::new());
     assert_eq!(doc.body.iter().find_map(|b| b.as_table()).and_then(|t| t.props.indent), Some(0.0));
 }
+
+/// A `sprmTDefTable` for `edges` with the given TC80s (tcgrf, then the four Brc80s top, left,
+/// bottom and right), one per cell.
+fn t_def_table_tcs(edges: &[i16], tcs: &[(u16, [[u8; 4]; 4])]) -> Vec<u8> {
+    let mut body = vec![(edges.len() as u8).saturating_sub(1)];
+    for e in edges {
+        body.extend_from_slice(&e.to_le_bytes());
+    }
+    for (grf, brcs) in tcs {
+        body.extend_from_slice(&grf.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes()); // wWidth
+        for b in brcs {
+            body.extend_from_slice(b);
+        }
+    }
+    let mut v = 0xD608u16.to_le_bytes().to_vec();
+    v.extend_from_slice(&((body.len() + 1) as u16).to_le_bytes());
+    v.extend_from_slice(&body);
+    v
+}
+
+#[test]
+fn a_cell_s_tc80_gives_its_borders_merges_and_alignment() {
+    use craft_wordmodel::props::{BorderStyle, VAlign, VMerge};
+    // Three cells: no border anywhere (nil Brc80s); borders left unset (all zero), so the
+    // table's show; a single border all round, vertically centred and starting a vertical merge.
+    const NIL: [u8; 4] = [0xFF; 4];
+    const SINGLE: [u8; 4] = [4, 1, 0, 0];
+    let tcs = [(0u16, [NIL; 4]), (0, [[0; 4]; 4]), (3 << 5 | 1 << 7, [SINGLE; 4])];
+    let text = "a\u{7}b\u{7}c\u{7}\u{7}tail\r";
+    let doc =
+        doc_of(text, vec![(0, in_table()), (6, row_end(t_def_table_tcs(&[0, 1440, 2880, 4320], &tcs))), (7, Vec::new())], Vec::new(), Vec::new());
+    let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    let cells = &t.rows[0].cells;
+    let none = cells[0].props.borders.expect("explicit borders");
+    assert!([none.top, none.left, none.bottom, none.right].iter().all(|b| b.is_some_and(|b| b.style == BorderStyle::None)));
+    assert_eq!(cells[1].props.borders, None, "the table's borders show");
+    let single = cells[2].props.borders.and_then(|b| b.top).expect("a top border");
+    assert_eq!(single.style, BorderStyle::Single);
+    assert_eq!((cells[2].props.vmerge, cells[2].props.valign), (VMerge::Restart, Some(VAlign::Center)));
+
+    // Word 97's horizontal merge: the first cell of the set (horzMerge 2), the next merged in (1).
+    let tcs = [(2u16, [[0; 4]; 4]), (1, [[0; 4]; 4]), (0, [[0; 4]; 4])];
+    let doc =
+        doc_of(text, vec![(0, in_table()), (6, row_end(t_def_table_tcs(&[0, 1440, 2880, 4320], &tcs))), (7, Vec::new())], Vec::new(), Vec::new());
+    let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    assert_eq!(t.rows[0].cells.iter().map(|c| c.span()).collect::<Vec<_>>(), [2, 1]);
+}

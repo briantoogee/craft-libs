@@ -86,6 +86,8 @@ pub(crate) struct RowInfo {
     /// so each row keeps its own; ascending in well-formed rows, the first edge usually 0
     /// (the row origin). Rows without a `sprmTDefTable` keep this empty.
     pub(crate) edges: Vec<f32>,
+    /// The cells' TC80s from the same `sprmTDefTable`, by cell index.
+    tcs: Vec<Tc80>,
     height: Option<f32>,
     height_rule: HeightRule,
     header: bool,
@@ -114,6 +116,8 @@ pub(crate) struct RowInfo {
     width: Option<TableWidth>,
     /// Per-cell margin overrides by side, keyed by (pre-merge) cell index.
     cell_margins: Vec<(u8, [Option<f32>; 4])>,
+    /// Each cell's borders from its TC80, by (pre-merge) cell index.
+    cell_borders: Vec<Borders>,
 }
 
 /// Read the table context out of a paragraph mark's PAPX grpprl.
@@ -182,6 +186,18 @@ impl RowInfo {
     fn default_margins(&self) -> Option<[f32; 4]> {
         self.margins.iter().any(Option::is_some).then(|| std::array::from_fn(|i| self.margins[i].unwrap_or(DEFAULT_CELL_MARGINS[i])))
     }
+}
+
+/// What a cell's TC80 ([MS-DOC] §2.9.322, in `sprmTDefTable`) says: its borders (Word 97's
+/// own record of them, written by later Words too; a side left all zero takes the table's), how
+/// it merges with its neighbours, and its vertical alignment.
+#[derive(Clone, Copy, Default)]
+struct Tc80 {
+    borders: Borders,
+    /// TCGRF.horzMerge: 1 merged into the cell before, 2 or 3 the first of a merged set.
+    horz_merge: u8,
+    vmerge: VMerge,
+    valign: Option<VAlign>,
 }
 
 /// A preferred table width.
@@ -319,7 +335,10 @@ pub(crate) fn decode(papx: &[u8]) -> RowInfo {
             P_IN_TABLE => r.in_table = prl.operand.first().copied().unwrap_or(0) != 0,
             P_TTP => r.ttp = prl.operand.first().copied().unwrap_or(0) != 0,
             P_ITAP => r.depth = i32_of(&prl).unwrap_or(0).max(0) as u32,
-            T_DEF_TABLE => r.edges = def_table_edges(prl.operand),
+            T_DEF_TABLE => {
+                r.edges = def_table_edges(prl.operand);
+                r.tcs = def_table_tcs(prl.operand);
+            }
             T_TABLE_HEADER => r.header = prl.operand.first().copied().unwrap_or(0) != 0,
             T_AUTOFIT => r.autofit = prl.operand.first().map(|&v| v != 0),
             // FtsWWidth_Table: ftsWidth 3 is twips, 2 fiftieths of a percent; 0 and 1 no width.
@@ -450,7 +469,38 @@ pub(crate) fn decode(papx: &[u8]) -> RowInfo {
         r.indent = Some(((l as f32 / 20.0) - gap).clamp(-1584.0, 1584.0));
     }
     r.float = pos.float();
+    apply_tcs(&mut r);
     r
+}
+
+/// Fold a row's TC80s into its cell overrides where no sprm gave one: vertical merges and
+/// alignment per cell, horizontal merges (Word 97's way, before `sprmTMerge`) when the row has
+/// none, and borders.
+fn apply_tcs(r: &mut RowInfo) {
+    let tcs = std::mem::take(&mut r.tcs);
+    for (i, tc) in tcs.iter().enumerate().take(MAX_COLS) {
+        let i = i as u8;
+        if tc.vmerge != VMerge::None && !r.vmerge.iter().any(|(k, _)| *k == i) {
+            r.vmerge.push((i, tc.vmerge));
+        }
+        if let Some(v) = tc.valign
+            && !r.valign.iter().any(|(k, _)| *k == i)
+        {
+            r.valign.push((i, v));
+        }
+    }
+    if r.merges.is_empty() {
+        let mut i = 0;
+        while i < tcs.len().min(MAX_COLS) {
+            let first = tcs.get(i).is_some_and(|t| t.horz_merge >= 2);
+            let end = (i + 1..tcs.len().min(MAX_COLS)).take_while(|&k| tcs.get(k).is_some_and(|t| t.horz_merge == 1)).last().map_or(i + 1, |k| k + 1);
+            if first && end > i + 1 {
+                r.merges.push((i as u8, end as u8));
+            }
+            i = end;
+        }
+    }
+    r.cell_borders = tcs.iter().map(|t| t.borders).collect();
 }
 
 /// A finished paragraph plus the bookkeeping the block assembly needs.
@@ -519,6 +569,11 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
             }
             if let Some((_, m)) = info.cell_margins.iter().find(|(k, _)| *k == i) {
                 c.props.partial_margins = Some(*m);
+            }
+            if let Some(b) =
+                info.cell_borders.get(i as usize).filter(|b| b.top.is_some() || b.left.is_some() || b.bottom.is_some() || b.right.is_some())
+            {
+                c.props.borders = Some(*b);
             }
         }
         for &(a, b) in info.merges.iter().take(MAX_COLS) {
@@ -763,6 +818,36 @@ fn def_table_edges(operand: &[u8]) -> Vec<f32> {
         }
     }
     edges
+}
+
+/// The TC80s after the edges of a `sprmTDefTable` operand (cb u16, itcMac u8, itcMac+1 edges,
+/// then up to itcMac TC80s of 20 bytes: tcgrf, wWidth, brcTop, brcLeft, brcBottom, brcRight).
+/// Fewer than itcMac (Word may stop early) leave the other cells with none.
+fn def_table_tcs(operand: &[u8]) -> Vec<Tc80> {
+    let itc = operand.get(2).copied().unwrap_or(0) as usize;
+    let start = 3 + (itc + 1) * 2;
+    let mut out = Vec::with_capacity(itc.min(MAX_COLS));
+    for i in 0..itc.min(MAX_COLS) {
+        let Some(tc) = operand.get(start + i * 20..start + i * 20 + 20) else { break };
+        let grf = u16::from_le_bytes([tc[0], tc[1]]);
+        // An all-zero Brc80 sets no border (the table's shows); all bits set (nil) is none.
+        let brc = |at: usize| tc.get(at..at + 4).filter(|b| b.iter().any(|x| *x != 0)).and_then(fmt::brc80);
+        out.push(Tc80 {
+            borders: Borders { top: brc(4), left: brc(8), bottom: brc(12), right: brc(16), between: None, inside_v: None },
+            horz_merge: (grf & 3) as u8,
+            vmerge: match (grf >> 5) & 3 {
+                1 => VMerge::Continue,
+                3 => VMerge::Restart,
+                _ => VMerge::None,
+            },
+            valign: match (grf >> 7) & 3 {
+                1 => Some(VAlign::Center),
+                2 => Some(VAlign::Bottom),
+                _ => None,
+            },
+        });
+    }
+    out
 }
 
 /// Table borders from `sprmTTableBorders80`: cb (0x18) then six Brc80s in the order top,
