@@ -378,3 +378,11 @@ fn a_paragraph_s_frame_sprms_change_its_style_s_frame() {
     assert_eq!((own.x, own.w, own.wrap.as_str()), (72.0, Some(144.0), "notBeside"));
     assert_eq!(paras[1].props.frame, None, "the second paragraph keeps its style's frame");
 }
+
+#[test]
+fn only_word_2002_s_cant_split_keeps_a_row_whole() {
+    // sprmTFCantSplit90, which Word writes for every row with merged cells and Word 2002 and
+    // later ignore, lets the row break across pages; sprmTFCantSplit doesn't.
+    assert!(!one_row_table(grpprl(&[(0x3403, &[1])])).rows[0].props.cant_split);
+    assert!(one_row_table(grpprl(&[(0x3466, &[1])])).rows[0].props.cant_split);
+}

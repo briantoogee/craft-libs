@@ -37,7 +37,9 @@ const T_DEF_TABLE_SHD_3RD: u16 = 0xD60C;
 const T_DEF_TABLE_SHD_RAW: u16 = 0xD670;
 const T_DEF_TABLE_SHD_RAW_2ND: u16 = 0xD671;
 const T_DEF_TABLE_SHD_RAW_3RD: u16 = 0xD672;
-const T_CANT_SPLIT_90: u16 = 0x3403;
+// sprmTFCantSplit90 (0x3403) is not read: Word 2002 and later ignore it and read sprmTFCantSplit
+// ([MS-DOC] §2.6.5 and its notes 150-153). Word writes it for every row with merged cells, so as
+// "can't split" it moved a tall row whole to the next page.
 const T_MERGE: u16 = 0x5624;
 const T_VERT_MERGE: u16 = 0xD62B;
 const T_VERT_ALIGN: u16 = 0xD62C;
@@ -302,7 +304,7 @@ pub(crate) fn decode(papx: &[u8]) -> RowInfo {
             P_ITAP => r.depth = i32_of(&prl).unwrap_or(0).max(0) as u32,
             T_DEF_TABLE => r.edges = def_table_edges(prl.operand),
             T_TABLE_HEADER => r.header = prl.operand.first().copied().unwrap_or(0) != 0,
-            T_CANT_SPLIT | T_CANT_SPLIT_90 => r.cant_split = prl.operand.first().copied().unwrap_or(0) != 0,
+            T_CANT_SPLIT => r.cant_split = prl.operand.first().copied().unwrap_or(0) != 0,
             T_ROW_HEIGHT => {
                 if let Some(v) = s16(&prl) {
                     if v < 0 {
