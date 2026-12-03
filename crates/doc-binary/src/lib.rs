@@ -768,7 +768,14 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
     // the end character, then emitted as one object (hyperlinks keep their result text).
     let mut field: Option<FieldBuild> = None;
     let mut fmt = FmtState::default();
+    // Whether the paragraph being built knows its style yet: its text is formatted against it,
+    // so it is looked up at the paragraph's mark before the text is read.
+    let mut styled = false;
     while cp < cp_end {
+        if !styled {
+            pb.props.style = style_ahead(ctx, cp, cp_end);
+            styled = true;
+        }
         // Bookmark boundaries at this CP (main-document walks only; subdocument walks get
         // an empty table and `cp` never matches the main-document CPs).
         // `<=` so a boundary inside a skipped stretch is still emitted (late) rather than
@@ -855,10 +862,11 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                 end_frame(&mut pb.props, row.is_some(), style_framed || fmt::places_frame(papx));
                 let fc = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
                 let chpx = ctx.chpx_bins.chpx(ctx.word, fc);
-                pb.mark = char_props(chpx, ctx.fonts, &CharProps::default());
+                pb.mark = char_props(chpx, ctx.fonts, &run_base(ctx, chpx, pb.props.style.as_deref()));
                 // A tracked paragraph mark: an inserted or deleted paragraph break.
                 ctx.revs.mark(&mut pb.mark, chpx, ctx.pieces.piece_prm(cp));
                 let done = std::mem::take(&mut pb);
+                styled = false;
                 out.push(ParaOut {
                     para: Paragraph {
                         text: done.text,
@@ -1021,6 +1029,31 @@ fn anchor_props(ctx: &WalkCtx<'_>, cp: u32) -> CharProps {
     let mut props = CharProps { hidden: char_props(chpx, ctx.fonts, &CharProps::default()).hidden, ..CharProps::default() };
     ctx.revs.mark(&mut props, chpx, ctx.pieces.piece_prm(cp));
     props
+}
+
+/// The style of the paragraph whose text starts at `cp`: its mark's (the next paragraph, cell or
+/// section mark before `cp_end`), whose PAPX names it. The paragraph's text is formatted against
+/// it, a toggle such as bold set to "the opposite of the style" included; the mark comes after
+/// the text, so it is looked up ahead. Unreadable stretches are skipped a piece at a time.
+fn style_ahead(ctx: &WalkCtx<'_>, mut cp: u32, cp_end: u32) -> Option<String> {
+    while cp < cp_end {
+        let (c, units) = match ctx.pieces.char_at(ctx.word, cp) {
+            Ok(found) => found,
+            Err(next) => {
+                cp = next;
+                continue;
+            }
+        };
+        let section_mark = c == '\u{C}' && ctx.sect_ends.binary_search(&cp.saturating_add(1)).is_ok();
+        if c == '\r' || c == '\u{7}' || section_mark {
+            let fc_mark = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
+            let (istd, papx) = ctx.papx_bins.papx(ctx.word, fc_mark);
+            let (istd, _) = huge_papx(istd, papx, ctx.data, ctx.work);
+            return ctx.raw_styles.get(usize::from(istd)).filter(|s| !s.name.is_empty()).map(|st| fmt::style_id(&st.name));
+        }
+        cp = cp.saturating_add(units.max(1));
+    }
+    None
 }
 
 /// What a run's CHPX applies over: the paragraph style's character properties and, over them,

@@ -800,6 +800,27 @@ fn a_toggle_is_the_opposite_of_the_paragraph_and_character_styles_together() {
     assert!(p.runs.iter().all(|r| r.props.style.as_deref() == Some("Strong")), "{:?}", p.runs);
 }
 
+/// A paragraph's text is formatted against the paragraph's style, which its mark names after
+/// the text: in a bold style, bold set to the opposite of the style's (0x81) is regular, as Word
+/// shows it, and so is the mark. Read against no style, such text came out bold.
+#[test]
+fn a_toggle_is_the_opposite_of_the_paragraph_style_named_after_the_text() {
+    let bold = grpprl(&[(0x0835, &[1])]);
+    let spec = RichSpec {
+        text: "ab\r",
+        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new()), (1, 0, "Heavy", Vec::new(), bold)],
+        fonts: vec!["Times New Roman"],
+        chpx_runs: vec![(0, grpprl(&[(0x0835, &[0x81])])), (1, Vec::new()), (2, grpprl(&[(0x0835, &[0x81])]))],
+        papx_entries: vec![(2, 1, Vec::new())],
+    };
+    let doc = read(&rich_doc(&spec)).expect("opens");
+    let p = para0(&doc);
+    assert_eq!(p.props.style.as_deref(), Some("Heavy"));
+    let bold = |c: &craft_wordmodel::props::CharProps| doc.styles.resolve_char(p.props.style.as_deref(), c).bold;
+    assert_eq!(p.runs.iter().map(|r| bold(&r.props)).collect::<Vec<_>>(), [false, true], "{:?}", p.runs);
+    assert!(!bold(&p.mark), "the mark too");
+}
+
 #[test]
 fn font_and_size_from_style_and_direct() {
     let spec = RichSpec {
