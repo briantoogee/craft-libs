@@ -2632,7 +2632,9 @@ fn second_table_gets_its_own_grid() {
     assert!(tables[0].props.borders.is_some() && tables[0].props.align.is_some() && tables[0].props.indent.is_some());
     assert_eq!(tables[1].props.borders, None, "borders reset");
     assert_eq!(tables[1].props.align, None, "alignment reset");
-    assert_eq!(tables[1].props.indent, None, "indent reset");
+    // Its own indent, from its own edges (its first cell's border at the margin, the text a cell
+    // margin in), not the first table's 36 pt.
+    assert_eq!(tables[1].props.indent, Some(5.4), "indent reset");
 }
 
 #[test]

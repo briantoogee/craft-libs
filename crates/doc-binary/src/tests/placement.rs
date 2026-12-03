@@ -386,3 +386,53 @@ fn only_word_2002_s_cant_split_keeps_a_row_whole() {
     assert!(!one_row_table(grpprl(&[(0x3403, &[1])])).rows[0].props.cant_split);
     assert!(one_row_table(grpprl(&[(0x3466, &[1])])).rows[0].props.cant_split);
 }
+
+#[test]
+fn a_table_keeps_its_column_widths_unless_it_fits_its_contents() {
+    // Without sprmTFAutofit (the default) Word keeps the columns' widths; with it they fit the
+    // contents, starting from each cell's own width.
+    assert!(one_row_table(Vec::new()).props.fixed);
+    let t = one_row_table(grpprl(&[(0x3615, &[1])]));
+    assert!(!t.props.fixed);
+    assert_eq!(t.rows[0].cells.iter().map(|c| c.props.width).collect::<Vec<_>>(), [Some(72.0), Some(72.0)]);
+    // sprmTTableWidth: 7200 twips, or 5000 fiftieths of a percent.
+    assert_eq!(
+        one_row_table([3u8, 0x20, 0x1C].iter().fold(0xF614u16.to_le_bytes().to_vec(), |mut v, b| {
+            v.push(*b);
+            v
+        }))
+        .props
+        .width,
+        Some(360.0)
+    );
+    assert_eq!(
+        one_row_table([2u8, 0x88, 0x13].iter().fold(0xF614u16.to_le_bytes().to_vec(), |mut v, b| {
+            v.push(*b);
+            v
+        }))
+        .props
+        .width_pct,
+        Some(100.0)
+    );
+}
+
+#[test]
+fn a_table_s_rows_place_it_from_their_left_edge() {
+    // A row from 720 twips left of the margin: the first cell's border there, its text a cell
+    // margin in (Word's 108 twips, or none when the row's padding says so). The indent in the
+    // model, before Word 2013's layout, is where that text starts.
+    let indent = |extra: Vec<u8>| {
+        let doc = doc_of(
+            ONE_ROW,
+            vec![(0, in_table()), (4, row_end([t_def_edges(&[-720, 1440, 2880]), extra].concat())), (5, Vec::new())],
+            Vec::new(),
+            Vec::new(),
+        );
+        doc.body.iter().find_map(|b| b.as_table()).and_then(|t| t.props.indent)
+    };
+    assert_eq!(indent(Vec::new()), Some(-30.6));
+    assert_eq!(indent(sprm_cb(0xD634, &[0, 1, 0x0A, 3, 0, 0])), Some(-36.0));
+    // Word's default row (its border 108 twips left of the margin) lines its text up with it.
+    let doc = doc_of(ONE_ROW, vec![(0, in_table()), (4, row_end(t_def_edges(&[-108, 1440, 2880]))), (5, Vec::new())], Vec::new(), Vec::new());
+    assert_eq!(doc.body.iter().find_map(|b| b.as_table()).and_then(|t| t.props.indent), Some(0.0));
+}

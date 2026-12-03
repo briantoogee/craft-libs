@@ -49,6 +49,11 @@ const T_CELL_WIDTH: u16 = 0xD635;
 /// `sprmTCellPadding` / `sprmTCellPaddingDefault`: cell margins (CSSAOperand) of a range of
 /// cells, or of every cell of the row.
 const T_CELL_PADDING: u16 = 0xD632;
+/// `sprmTFAutofit`: the columns fit their contents; without it (the default) they keep their
+/// widths, Word's "fixed column width".
+const T_AUTOFIT: u16 = 0x3615;
+/// `sprmTTableWidth`: the table's preferred width (FtsWWidth_Table: ftsWidth, wWidth).
+const T_TABLE_WIDTH: u16 = 0xF614;
 const T_CELL_PADDING_DEFAULT: u16 = 0xD634;
 /// Word's cell margins when a row gives none (top, left, bottom, right; [MS-DOC]
 /// sprmTCellPaddingDefault): 108 twips at the sides.
@@ -102,6 +107,11 @@ pub(crate) struct RowInfo {
     float: Option<TableFloat>,
     /// The row's default cell margins by side (top, left, bottom, right), where it sets them.
     margins: [Option<f32>; 4],
+    /// `sprmTFAutofit`, where the row sets it.
+    autofit: Option<bool>,
+    /// The table's preferred width, as `sprmTTableWidth` gives it: in points, or a percentage
+    /// of the text column.
+    width: Option<TableWidth>,
     /// Per-cell margin overrides by side, keyed by (pre-merge) cell index.
     cell_margins: Vec<(u8, [Option<f32>; 4])>,
 }
@@ -172,6 +182,13 @@ impl RowInfo {
     fn default_margins(&self) -> Option<[f32; 4]> {
         self.margins.iter().any(Option::is_some).then(|| std::array::from_fn(|i| self.margins[i].unwrap_or(DEFAULT_CELL_MARGINS[i])))
     }
+}
+
+/// A preferred table width.
+#[derive(Clone, Copy)]
+enum TableWidth {
+    Points(f32),
+    Percent(f32),
 }
 
 /// A CSSAOperand (cb, then a CSSA: itcFirst, itcLim, grfbrc, ftsWidth, wWidth): the cells it
@@ -304,6 +321,15 @@ pub(crate) fn decode(papx: &[u8]) -> RowInfo {
             P_ITAP => r.depth = i32_of(&prl).unwrap_or(0).max(0) as u32,
             T_DEF_TABLE => r.edges = def_table_edges(prl.operand),
             T_TABLE_HEADER => r.header = prl.operand.first().copied().unwrap_or(0) != 0,
+            T_AUTOFIT => r.autofit = prl.operand.first().map(|&v| v != 0),
+            // FtsWWidth_Table: ftsWidth 3 is twips, 2 fiftieths of a percent; 0 and 1 no width.
+            T_TABLE_WIDTH => {
+                r.width = match prl.operand {
+                    [3, w0, w1, ..] => Some(TableWidth::Points((u16::from_le_bytes([*w0, *w1]) as f32 / 20.0).clamp(0.0, 1584.0))),
+                    [2, w0, w1, ..] => Some(TableWidth::Percent((u16::from_le_bytes([*w0, *w1]) as f32 / 50.0).clamp(0.0, 600.0))),
+                    _ => None,
+                }
+            }
             T_CANT_SPLIT => r.cant_split = prl.operand.first().copied().unwrap_or(0) != 0,
             T_ROW_HEIGHT => {
                 if let Some(v) = s16(&prl) {
@@ -554,7 +580,7 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
             return;
         }
         let mut props = props.clone();
-        let (grid, at) = match shared_grid(rows) {
+        let (grid, at, left) = match shared_grid(rows) {
             Some((edges, at)) => {
                 // The indent is the row that gave it; a row reaching further left moves the
                 // table's edge out with it.
@@ -564,15 +590,41 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
                 {
                     *indent = (*indent + (left - origin).min(0.0)).clamp(-1584.0, 1584.0);
                 }
-                (edges.windows(2).map(|w| w[1] - w[0]).collect::<Vec<f32>>(), at)
+                (edges.windows(2).map(|w| w[1] - w[0]).collect::<Vec<f32>>(), at, edges.first().copied())
             }
-            None => (first_grid.to_vec(), vec![None; rows.len()]),
+            None => (first_grid.to_vec(), vec![None; rows.len()], rows.iter().find_map(|(_, info)| info.edges.first().copied())),
         };
+        // Without sprmTDxaLeft the rows' own edges place the table: its left edge (the first
+        // cell's border) at the leftmost, measured from the margin, as Word lays a .doc table out.
+        // The model's indent, before Word 2013's layout, is where the first cell's text starts.
+        if props.indent.is_none()
+            && let Some(left) = left
+        {
+            let first_margin = rows
+                .first()
+                .and_then(|(_, info)| info.cell_margins.iter().find(|(k, _)| *k == 0).and_then(|(_, m)| m[1]))
+                .or(props.cell_margins.map(|m| m[1]))
+                .unwrap_or(DEFAULT_CELL_MARGINS[1]);
+            props.indent = Some((left + first_margin).clamp(-1584.0, 1584.0));
+        }
         let built = rows
             .drain(..)
             .zip(at)
             .map(|((cells, info), at)| {
+                let mapped = at.is_some();
                 let mut row = build_row(cells, &info, at.as_deref(), grid.len());
+                if mapped {
+                    // Each cell's preferred width is what its edges give it, as Word writes it to
+                    // a .docx: an auto-fit table starts from those widths.
+                    let mut col = row.props.grid_before as usize;
+                    for c in row.cells.iter_mut() {
+                        let span = c.props.span.max(1) as usize;
+                        if c.props.width.is_none() && c.props.width_pct.is_none() {
+                            c.props.width = Some(grid.iter().skip(col).take(span).sum());
+                        }
+                        col += span;
+                    }
+                }
                 if !info.ttp {
                     for (i, c) in row.cells.iter_mut().enumerate() {
                         if c.props.width.is_none() && c.props.span == 1 {
@@ -646,6 +698,12 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
                 if rows.is_empty() {
                     props.float = info.float;
                     props.cell_margins = info.default_margins();
+                    props.fixed = info.autofit != Some(true);
+                    match info.width {
+                        Some(TableWidth::Points(w)) => props.width = Some(w),
+                        Some(TableWidth::Percent(p)) => props.width_pct = Some(p),
+                        None => {}
+                    }
                 }
                 rows.push((std::mem::take(&mut cells), info));
             }
