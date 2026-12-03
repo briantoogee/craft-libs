@@ -915,7 +915,10 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                         // Every anchor of a picture gets its own copy of the alt text; the
                         // copies are charged to the work budget (#3709).
                         let alt = if ctx.work.charge(p.alt.len() as u64, Cost::AltText) { p.alt.clone() } else { String::new() };
-                        pb.push('\u{FFFC}', anchor_props(ctx, cp));
+                        // The picture is a character of its run: its font sets the line's height
+                        // around it, as for a picture in a .docx run.
+                        let props = props_at(ctx, cp, pb.props.style.as_deref());
+                        pb.push('\u{FFFC}', props);
                         pb.objects.push(p.object(alt));
                     }
                     None => pics.dropped(cp),
@@ -1048,6 +1051,19 @@ fn char_style<'a>(ctx: &WalkCtx<'a>, grpprl: &[u8]) -> Option<&'a craft_wordmode
 const C_ISTD: u16 = 0x4A30;
 /// The fixed index of Default Paragraph Font, the base of every character style.
 const ISTD_DEFAULT_PARAGRAPH_FONT: u16 = 10;
+
+/// The formatting of the character at `cp` in a paragraph of `style`, as text gets it: its
+/// CHPX over the style's character properties, the piece's prm, and its revision marks.
+fn props_at(ctx: &WalkCtx<'_>, cp: u32, style: Option<&str>) -> CharProps {
+    let fc = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
+    let grpprl = ctx.chpx_bins.chpx(ctx.word, fc);
+    let base = &run_base(ctx, grpprl, style);
+    let mut props = char_props(grpprl, ctx.fonts, base);
+    let piece_prm = ctx.pieces.piece_prm(cp);
+    apply_prm(&mut props, piece_prm, ctx.fonts, base, ctx.work);
+    ctx.revs.mark(&mut props, grpprl, piece_prm);
+    props
+}
 
 /// Emit a finished field: HYPERLINK keeps its result text as a linked run; every other
 /// field becomes one inline object with its cached result.

@@ -177,6 +177,23 @@ fn an_inline_shape_with_no_picture_keeps_its_place() {
     assert_eq!((w, h, fill, stroke, extra.hr), (72.0, 36.0, None, None, None));
 }
 
+/// An inline picture is a character of its run: the run's font and size come with it, as with a
+/// picture in a .docx run, and they set the height of the line around it.
+#[test]
+fn an_inline_picture_takes_its_run_s_formatting() {
+    let png = tiny_png();
+    let shape = sp(&[fsp(75, 1025, 0xA00), fopt(&[(0x0104, 1)], &[])]);
+    let data = picf_shape(&[shape, fbse_png(&png)].concat());
+    let text = "\u{1}\r";
+    let ccp = text.chars().count() as u32;
+    let run = grpprl(&[(0x6A03, &0u32.to_le_bytes()), (0x4A43, &32u16.to_le_bytes())]);
+    let spec = StructSpec { text, data_stream: data, chpx_runs: vec![(0, run)], ..structured_spec(text, ccp) };
+    let doc = read(&struct_doc(&spec)).expect("opens");
+    let p0 = doc.body.first().and_then(|b| b.as_para()).expect("para");
+    assert!(matches!(p0.objects.first(), Some(InlineObject::Image { .. })));
+    assert_eq!(p0.runs.first().and_then(|r| r.props.size), Some(16.0), "{:?}", p0.runs);
+}
+
 #[test]
 fn floating_picture_from_the_blip_store_keeps_position_and_wrap() {
     let png = tiny_png();
