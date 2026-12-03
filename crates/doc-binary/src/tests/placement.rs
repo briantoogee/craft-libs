@@ -284,3 +284,97 @@ proptest! {
         let _ = read(&f);
     }
 }
+
+/// The frame of the first body paragraph of `text`, whose marks take `papx`.
+fn first_props(text: &'static str, papx: Vec<(u32, Vec<u8>)>) -> craft_wordmodel::props::ParaProps {
+    let doc = doc_of(text, papx, Vec::new(), Vec::new());
+    doc.body.iter().find_map(|b| b.as_para()).expect("para").props.clone()
+}
+
+#[test]
+fn a_framed_paragraph_keeps_its_frame() {
+    // Anchored to the page on both axes (sprmPPc 0x90), right-aligned (the reserved -8), an inch
+    // down (1441, one more than its twips), 2 inches wide, at least 12 pt tall, nothing beside
+    // it, 187 twips from the text at its sides and 40 above and below.
+    let p = first_props(
+        "framed\rnext\r",
+        vec![
+            (
+                0,
+                grpprl(&[
+                    (0x261B, &[0x90]),
+                    (0x8418, &(-8i16).to_le_bytes()),
+                    (0x8419, &1441i16.to_le_bytes()),
+                    (0x841A, &2880u16.to_le_bytes()),
+                    (0x442B, &(0x8000u16 | 240).to_le_bytes()),
+                    (0x2423, &[1]),
+                    (0x842F, &187u16.to_le_bytes()),
+                    (0x842E, &40u16.to_le_bytes()),
+                ]),
+            ),
+            (7, Vec::new()),
+        ],
+    );
+    let f = p.frame.expect("framed");
+    assert_eq!((f.h_anchor.as_str(), f.v_anchor.as_str(), f.x_align.as_deref(), f.y), ("page", "page", Some("right"), 72.0));
+    assert_eq!((f.w, f.h, f.h_exact, f.wrap.as_str()), (Some(144.0), Some(12.0), false, "notBeside"));
+    assert!(f.h_space > 9.0 && f.v_space == 2.0, "distances {} {}", f.h_space, f.v_space);
+
+    // A position alone: the column and the top margin, text wrapped around it automatically.
+    let p = first_props("framed\rnext\r", vec![(0, grpprl(&[(0x8418, &7201i16.to_le_bytes()), (0x8419, &577i16.to_le_bytes())])), (7, Vec::new())]);
+    let f = p.frame.expect("framed");
+    assert_eq!((f.h_anchor.as_str(), f.v_anchor.as_str(), f.x, f.y, f.wrap.as_str()), ("text", "margin", 360.0, 28.8, "auto"));
+}
+
+#[test]
+fn anchors_or_wrapping_alone_make_no_frame() {
+    // Word writes sprmPPc on the paragraphs of a text box, say: without a position or a size
+    // they are in no frame.
+    let p = first_props("plain\rnext\r", vec![(0, grpprl(&[(0x261B, &[0x20]), (0x2423, &[2]), (0x2430, &[1])])), (6, Vec::new())]);
+    assert_eq!(p.frame, None);
+}
+
+#[test]
+fn a_drop_cap_is_read_and_its_frame_left_to_it() {
+    // DCS 0x19: a drop cap in the text (fdct 1), three lines (cl 3), 72 twips from the text.
+    let p = first_props(
+        "Dropped\rnext\r",
+        vec![(0, grpprl(&[(0x442C, &[0x19, 0x00]), (0x261B, &[0x20]), (0x2423, &[2]), (0x842F, &72u16.to_le_bytes())])), (8, Vec::new())],
+    );
+    assert_eq!((p.drop_cap, p.drop_cap_margin, p.drop_cap_distance, p.frame), (Some(3), None, Some(3.6), None));
+}
+
+#[test]
+fn frame_sprms_in_a_table_place_no_paragraph() {
+    // Word writes frame sprms on the paragraphs of a positioned table, beside its own.
+    let framed = [in_table(), grpprl(&[(0x8418, &(-8i16).to_le_bytes()), (0x8419, &(-12i16).to_le_bytes()), (0x261B, &[0x90])])].concat();
+    let doc = doc_of(ONE_ROW, vec![(0, framed), (4, row_end(t_def_edges(&[0, 1440, 2880]))), (5, Vec::new())], Vec::new(), Vec::new());
+    let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    let frames = t.rows[0].cells.iter().flat_map(|c| c.blocks.iter()).filter_map(|b| b.as_para()).filter(|p| p.props.frame.is_some()).count();
+    assert_eq!(frames, 0);
+}
+
+#[test]
+fn a_paragraph_s_frame_sprms_change_its_style_s_frame() {
+    // A style framed an inch right of the column, 2 inches wide; a paragraph of it that only
+    // says nothing goes beside its frame; a style with only an anchor lock is no frame.
+    let spec = RichSpec {
+        text: "one\rtwo\rthree\r",
+        styles: vec![
+            (1, 0x0FFF, "Normal", Vec::new(), Vec::new()),
+            (1, 0, "Side", grpprl(&[(0x8418, &1441i16.to_le_bytes()), (0x841A, &2880u16.to_le_bytes())]), Vec::new()),
+            (1, 0, "Locked", grpprl(&[(0x2430, &[1])]), Vec::new()),
+        ],
+        fonts: vec!["Times New Roman"],
+        chpx_runs: vec![(0, Vec::new())],
+        papx_entries: vec![(0, 1, grpprl(&[(0x2423, &[1])])), (4, 1, Vec::new()), (8, 2, Vec::new())],
+    };
+    let doc = read(&rich_doc(&spec)).expect("opens");
+    let side = doc.styles.styles.iter().find(|s| s.name == "Side").and_then(|s| s.para.frame.clone()).expect("framed style");
+    assert_eq!((side.x, side.w, side.wrap.as_str()), (72.0, Some(144.0), "auto"));
+    assert!(doc.styles.styles.iter().find(|s| s.name == "Locked").is_some_and(|s| s.para.frame.is_none()));
+    let paras: Vec<_> = doc.body.iter().filter_map(|b| b.as_para()).collect();
+    let own = paras[0].props.frame.clone().expect("the paragraph's own frame");
+    assert_eq!((own.x, own.w, own.wrap.as_str()), (72.0, Some(144.0), "notBeside"));
+    assert_eq!(paras[1].props.frame, None, "the second paragraph keeps its style's frame");
+}

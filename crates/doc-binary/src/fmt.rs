@@ -2,7 +2,8 @@
 
 use craft_wordmodel::Rgb;
 use craft_wordmodel::props::{
-    Align, Border, BorderStyle, Borders, CharProps, Highlight, LineSpacing, ParaProps, TabAlign, TabLeader, TabStop, TextColor, Underline, VertAlign,
+    Align, Border, BorderStyle, Borders, CharProps, Highlight, LineSpacing, ParaProps, TabAlign, TabLeader, TabStop, TextColor, TextFrame, Underline,
+    VertAlign,
 };
 use craft_wordmodel::styles::{Style, StyleKind, StyleSheet};
 
@@ -51,6 +52,23 @@ const P_CONTEXTUAL_SPACING: u16 = 0x246D;
 /// `sprmPDyaBefore` / `sprmPDyaAfter` (see [`fixed_auto_spacing`] for the documents that fix it).
 const P_BEFORE_AUTO: u16 = 0x245B;
 const P_AFTER_AUTO: u16 = 0x245C;
+// Text frames ([MS-DOC] §2.6.2): the anchors (PositionCodeOperand), the position (XAS_plusOne /
+// YAS_plusOne, a few values naming an alignment), the size, the wrapping, the distances from the
+// text around it and the anchor lock; and the drop cap (DCS), which Word sets in a frame too.
+const P_PC: u16 = 0x261B;
+const P_DXA_ABS: u16 = 0x8418;
+const P_DYA_ABS: u16 = 0x8419;
+const P_DXA_WIDTH: u16 = 0x841A;
+const P_WR: u16 = 0x2423;
+const P_W_HEIGHT_ABS: u16 = 0x442B;
+const P_DCS: u16 = 0x442C;
+const P_DYA_FROM_TEXT: u16 = 0x842E;
+const P_DXA_FROM_TEXT: u16 = 0x842F;
+const P_F_LOCKED: u16 = 0x2430;
+/// The sprms that place a paragraph in a frame: a position or a size. The others (anchors,
+/// wrapping, distances) only describe a frame one of these makes.
+const FRAME_PLACING: [u16; 4] = [P_DXA_ABS, P_DYA_ABS, P_DXA_WIDTH, P_W_HEIGHT_ABS];
+const FRAME_SPRMS: [u16; 9] = [P_PC, P_DXA_ABS, P_DYA_ABS, P_DXA_WIDTH, P_WR, P_W_HEIGHT_ABS, P_DYA_FROM_TEXT, P_DXA_FROM_TEXT, P_F_LOCKED];
 /// Automatic space before and after where the document asks for fixed values in place of Word's
 /// HTML-like automatic spacing (ECMA-376 Part 4 §14.8.3.15).
 const FIXED_AUTO_BEFORE: f32 = 5.0;
@@ -416,6 +434,21 @@ pub(crate) fn apply_para(p: &mut ParaProps, prl: &Prl) {
         P_CONTEXTUAL_SPACING => p.contextual_spacing = prl.operand.first().map(|&v| v != 0),
         P_BEFORE_AUTO => p.space_before_auto = prl.operand.first().map(|&v| v != 0),
         P_AFTER_AUTO => p.space_after_auto = prl.operand.first().map(|&v| v != 0),
+        P_DCS => {
+            // DCS: fdct (3 bits: 1 in the text, 2 in the margin), cl (5 bits: lines dropped).
+            let b = prl.operand.first().copied().unwrap_or(0);
+            match b & 7 {
+                kind @ (1 | 2) => {
+                    p.drop_cap = Some((b >> 3).clamp(1, 10));
+                    p.drop_cap_margin = (kind == 2).then_some(true);
+                }
+                _ => {
+                    p.drop_cap = None;
+                    p.drop_cap_margin = None;
+                }
+            }
+        }
+        op if FRAME_SPRMS.contains(&op) => apply_frame(p.frame.get_or_insert_with(default_frame), prl),
         P_KEEP => {
             if matches!(sprm::toggle(prl), Toggle::On) {
                 p.keep_lines = Some(true);
@@ -479,10 +512,13 @@ pub(crate) fn stylesheet(raw: &[crate::stsh::RawStyle], fonts: &[String], standa
         // Inherit: properties come from the base chain, root first, then our own grpprls.
         let mut chr = CharProps::default();
         let mut para = ParaProps::default();
+        let mut placed = false;
         for s in style_chain(raw, istd).into_iter().filter_map(|i| raw.get(i)) {
             apply_chain(&mut chr, &s.chpx, fonts);
             apply_chain_para(&mut para, &s.papx);
+            placed |= places_frame(&s.papx);
         }
+        settle_frame(&mut para, placed);
         if para.outline_level.is_none() && kind == StyleKind::Paragraph {
             let h = heading_level(&st.name);
             if h > 0 {
@@ -581,6 +617,101 @@ fn apply_chain(chr: &mut CharProps, grpprl: &[u8], fonts: &[String]) {
         if prl.sgc() == 2 {
             apply_char(chr, &prl, &base, fonts);
         }
+    }
+}
+
+/// A frame before any of its sprms: anchored to the top margin and the column (the anchors
+/// [MS-DOC] gives an absolutely positioned table without `sprmTPc`), sized to its text, text
+/// wrapped around it automatically.
+fn default_frame() -> TextFrame {
+    TextFrame { h_anchor: "text".into(), v_anchor: "margin".into(), wrap: "auto".into(), ..Default::default() }
+}
+
+/// Apply a frame sprm to `f`.
+fn apply_frame(f: &mut TextFrame, prl: &Prl) {
+    let s16 = || u16_of(prl).map(|v| v as i16);
+    let tw = |v: i32| (v as f32 / 20.0).clamp(-1584.0, 1584.0);
+    let align = |names: &[&str], v: i16| -> Option<String> {
+        // The reserved values: 0, -4, -8, -12, -16 (and -20) name the alignments in order.
+        (v <= 0 && v % 4 == 0).then(|| names.get((-v / 4) as usize)).flatten().map(|s| (*s).to_string())
+    };
+    match prl.op {
+        P_PC => {
+            let pc = prl.operand.first().copied().unwrap_or(0xF0);
+            match (pc >> 4) & 3 {
+                0 => f.v_anchor = "margin".into(),
+                1 => f.v_anchor = "page".into(),
+                2 => f.v_anchor = "text".into(),
+                _ => {}
+            }
+            match (pc >> 6) & 3 {
+                0 => f.h_anchor = "text".into(),
+                1 => f.h_anchor = "margin".into(),
+                2 => f.h_anchor = "page".into(),
+                _ => {}
+            }
+        }
+        P_DXA_ABS => {
+            if let Some(v) = s16() {
+                f.x_align = align(&["left", "center", "right", "inside", "outside"], v);
+                f.x = if f.x_align.is_some() { 0.0 } else { tw(i32::from(v) - 1) };
+            }
+        }
+        P_DYA_ABS => {
+            // 0 is "inline": no alignment and no offset.
+            if let Some(v) = s16() {
+                f.y_align = align(&["", "top", "center", "bottom", "inside", "outside"], v).filter(|a| !a.is_empty());
+                f.y = if f.y_align.is_some() || v == 0 { 0.0 } else { tw(i32::from(v) - 1) };
+            }
+        }
+        P_DXA_WIDTH => f.w = u16_of(prl).filter(|&v| v > 0).map(|v| tw(i32::from(v)).max(0.0)),
+        P_W_HEIGHT_ABS => {
+            // WHeightAbs: 15 bits of height, then fMinHeight; 0 sizes the frame to its text.
+            let v = u16_of(prl).unwrap_or(0);
+            let h = v & 0x7FFF;
+            f.h = (h > 0).then(|| tw(i32::from(h)).max(0.0));
+            f.h_exact = h > 0 && v & 0x8000 == 0;
+        }
+        P_WR => {
+            f.wrap = match prl.operand.first().copied().unwrap_or(0) {
+                1 => "notBeside",
+                2 => "around",
+                3 => "none",
+                4 => "tight",
+                5 => "through",
+                _ => "auto",
+            }
+            .into();
+        }
+        P_DYA_FROM_TEXT => f.v_space = u16_of(prl).map_or(0.0, |v| tw(i32::from(v)).max(0.0)),
+        P_DXA_FROM_TEXT => f.h_space = u16_of(prl).map_or(0.0, |v| tw(i32::from(v)).max(0.0)),
+        P_F_LOCKED => f.anchor_lock = prl.operand.first().map(|&v| v != 0),
+        _ => {}
+    }
+}
+
+/// Whether a grpprl places a paragraph in a frame (a position or a size, [`FRAME_PLACING`]).
+pub(crate) fn places_frame(grpprl: &[u8]) -> bool {
+    sprm::iter(grpprl).any(|p| FRAME_PLACING.contains(&p.op))
+}
+
+/// Whether a grpprl has any frame sprm.
+pub(crate) fn has_frame_sprm(grpprl: &[u8]) -> bool {
+    sprm::iter(grpprl).any(|p| FRAME_SPRMS.contains(&p.op))
+}
+
+/// Settle the frame `p` read from its sprms: none unless something `placed` it (anchors,
+/// wrapping or distances alone describe no frame; Word writes `sprmPPc` on paragraphs of text
+/// boxes, say), and none for a drop cap, whose frame Word draws itself (its distance from the
+/// text is the frame's).
+pub(crate) fn settle_frame(p: &mut ParaProps, placed: bool) {
+    if p.drop_cap.is_some() {
+        if let Some(d) = p.frame.as_ref().map(|f| f.h_space).filter(|d| *d > 0.0) {
+            p.drop_cap_distance = Some(d.min(craft_wordmodel::resolve::MAX_DROP_CAP_DISTANCE));
+        }
+        p.frame = None;
+    } else if !placed {
+        p.frame = None;
     }
 }
 

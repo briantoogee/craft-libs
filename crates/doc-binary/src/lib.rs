@@ -514,6 +514,29 @@ fn fix_auto_spacing(doc: &mut Document) {
     }
 }
 
+/// Before a paragraph's own sprms: when they change its frame, start from its style's frame, so
+/// that they change it field by field, as Word applies a style's properties and then the
+/// paragraph's. Whether the style puts the paragraph in a frame.
+fn start_frame(sheet: &StyleSheet, props: &mut craft_wordmodel::props::ParaProps, papx: &[u8]) -> bool {
+    let style_frame = props.style.as_deref().and_then(|id| sheet.get(id)).and_then(|s| s.para.frame.clone());
+    let framed = style_frame.is_some();
+    if fmt::has_frame_sprm(papx) {
+        props.frame = style_frame;
+    }
+    framed
+}
+
+/// After a paragraph's own sprms: no frame in a table, where frame sprms place the table (Word
+/// writes them beside its own position sprms, `table::decode`); elsewhere the frame settled as
+/// [`fmt::settle_frame`] says, `placed` when the style or the paragraph gives a position or size.
+fn end_frame(props: &mut craft_wordmodel::props::ParaProps, in_table: bool, placed: bool) {
+    if in_table {
+        props.frame = None;
+    } else {
+        fmt::settle_frame(props, placed);
+    }
+}
+
 /// Read a Word 6.0/95 file ([`word6`]): its main text, with its character and paragraph
 /// formatting and table rows translated to Word 97 sprms, through the same walk as a Word 97 file.
 /// Its paragraph styles are read too; character styles and the other stories are not yet, and a
@@ -809,6 +832,7 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                 let row = row.is_table().then(|| Box::new(row));
                 let mut ilvl = 0u8;
                 let mut ilfo = 0i32;
+                let style_framed = start_frame(ctx.sheet, &mut pb.props, papx);
                 for prl in sprm::iter(papx) {
                     if prl.op == P_ILVL {
                         ilvl = prl.operand.first().copied().unwrap_or(0).min(8);
@@ -828,6 +852,7 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                 if let Some(num) = num_of(ilfo) {
                     pb.props.numbering = Some(NumRef { num, level: ilvl });
                 }
+                end_frame(&mut pb.props, row.is_some(), style_framed || fmt::places_frame(papx));
                 let fc = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
                 let chpx = ctx.chpx_bins.chpx(ctx.word, fc);
                 pb.mark = char_props(chpx, ctx.fonts, &CharProps::default());
