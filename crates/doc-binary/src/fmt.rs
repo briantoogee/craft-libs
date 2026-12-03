@@ -47,6 +47,14 @@ const P_KEEP_FOLLOW: u16 = 0x2406; // keep with next
 const P_PAGE_BREAK_BEFORE: u16 = 0x2407;
 /// `sprmPFContextualSpacing`: no space between paragraphs of the same style.
 const P_CONTEXTUAL_SPACING: u16 = 0x246D;
+/// `sprmPFDyaBeforeAuto` / `sprmPFDyaAfterAuto`: automatic space before / after, in place of
+/// `sprmPDyaBefore` / `sprmPDyaAfter` (see [`fixed_auto_spacing`] for the documents that fix it).
+const P_BEFORE_AUTO: u16 = 0x245B;
+const P_AFTER_AUTO: u16 = 0x245C;
+/// Automatic space before and after where the document asks for fixed values in place of Word's
+/// HTML-like automatic spacing (ECMA-376 Part 4 §14.8.3.15).
+const FIXED_AUTO_BEFORE: f32 = 5.0;
+const FIXED_AUTO_AFTER: f32 = 10.0;
 const P_OUTLVL: u16 = 0x2640;
 // Paragraph borders ([MS-DOC] §2.6.2). The 80 forms carry a Brc80 (palette colour), the
 // newer ones a BrcOperand: cb(1) + Brc(8, with a full COLORREF).
@@ -406,6 +414,8 @@ pub(crate) fn apply_para(p: &mut ParaProps, prl: &Prl) {
             }
         }
         P_CONTEXTUAL_SPACING => p.contextual_spacing = prl.operand.first().map(|&v| v != 0),
+        P_BEFORE_AUTO => p.space_before_auto = prl.operand.first().map(|&v| v != 0),
+        P_AFTER_AUTO => p.space_after_auto = prl.operand.first().map(|&v| v != 0),
         P_KEEP => {
             if matches!(sprm::toggle(prl), Toggle::On) {
                 p.keep_lines = Some(true);
@@ -571,6 +581,19 @@ fn apply_chain(chr: &mut CharProps, grpprl: &[u8], fonts: &[String]) {
         if prl.sgc() == 2 {
             apply_char(chr, &prl, &base, fonts);
         }
+    }
+}
+
+/// Fixed space for automatic spacing, for a document that asks for it
+/// (`Copts.fDontUseHTMLParagraphAutoSpacing`): Word then puts 5 pt before and 10 pt after a
+/// paragraph whose space is automatic (ECMA-376 Part 4 §14.8.3.15) instead of its HTML-like
+/// spacing; the space stored beside the flag is ignored either way ([MS-DOC] sprmPDyaBefore).
+pub(crate) fn fixed_auto_spacing(p: &mut ParaProps) {
+    if p.space_before_auto.take() == Some(true) {
+        p.space_before = Some(FIXED_AUTO_BEFORE);
+    }
+    if p.space_after_auto.take() == Some(true) {
+        p.space_after = Some(FIXED_AUTO_AFTER);
     }
 }
 

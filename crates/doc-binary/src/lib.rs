@@ -448,9 +448,70 @@ fn read_limited(bytes: &[u8], password: Option<&str>, max_paragraphs: usize) -> 
     doc.media.extend(pics.media);
     doc.revisions = revs.take();
     doc.body = table::assemble(paras);
+    apply_dop(&mut doc, &table, &fib);
     doc.ensure_nonempty();
     work.log();
     Ok(doc)
+}
+
+/// The document settings the document properties (`Dop`, [MS-DOC] §2.7) give, as the same
+/// settings read from a .docx: from `DopBase` (every version), facing pages
+/// (`evenAndOddHeaders`), hyphenation, mirror margins, the default tab stop and, from `copts60`,
+/// whether a justified line ending in a manual line break is stretched; from a Dop2000 or later
+/// (Word 2000 on), `Copts.fDontUseHTMLParagraphAutoSpacing` ([`fix_auto_spacing`]). A Dop too
+/// short for a field leaves its setting as it was.
+fn apply_dop(doc: &mut Document, table: &[u8], fib: &fib::Fib) {
+    let Some(dop) = fib.pair(fib::pair::DOP).and_then(|(fc, lcb)| table.get(fc as usize..(fc as usize).checked_add(lcb as usize)?)) else {
+        return;
+    };
+    let u16_at = |o: usize| dop.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let s = &mut doc.settings;
+    if let Some(&flags) = dop.first() {
+        s.even_odd_headers = flags & 1 != 0; // fFacingPages
+    }
+    if let Some(w) = dop.get(4..8).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) {
+        s.hyphenate_caps = w & (1 << 11) != 0; // fHyphCapitals
+        s.auto_hyphenation = w & (1 << 12) != 0; // fAutoHyphen
+        s.mirror_margins = w & (1 << 21) != 0; // fMirrorMargins
+    }
+    // copts60.fExpShRtn is the opposite of doNotExpandShiftReturn.
+    if let Some(copts60) = u16_at(8) {
+        s.do_not_expand_shift_return = copts60 & (1 << 13) == 0;
+    }
+    if let Some(tab) = u16_at(10).filter(|&v| v > 0) {
+        s.default_tab = (f32::from(tab) / 20.0).clamp(1.0, 1584.0); // dxaTab
+    }
+    if let Some(zone) = u16_at(14).filter(|&v| v > 0) {
+        s.hyphenation_zone = (f32::from(zone) / 20.0).min(1584.0); // dxaHotZ
+    }
+    if let Some(limit) = u16_at(16) {
+        s.consecutive_hyphen_limit = u32::from(limit).min(32_767); // cConsecHypLim
+    }
+    // Copts.fDontUseHTMLParagraphAutoSpacing: bit 2 of the dword after copts80, at offset 512 of
+    // a Dop2000 (544 bytes) and the longer ones built on it; Word 97's Dop has no such option.
+    if dop.len() >= 544 && dop.get(512).is_some_and(|b| b & 0x04 != 0) {
+        fix_auto_spacing(doc);
+    }
+}
+
+/// A document that turns Word's HTML-like paragraph spacing off: the space between two
+/// paragraphs is the first's space after plus the second's space before, not the larger (as
+/// `w:doNotUseHTMLParagraphAutoSpacing` reads from a .docx), and automatic space before and
+/// after is a fixed 5 and 10 pt ([`fmt::fixed_auto_spacing`]), in styles and paragraphs alike.
+fn fix_auto_spacing(doc: &mut Document) {
+    doc.settings.sum_paragraph_spacing = true;
+    for s in Arc::make_mut(&mut doc.styles).styles.iter_mut() {
+        fmt::fixed_auto_spacing(&mut s.para);
+    }
+    let mut fix = |p: &mut Paragraph| fmt::fixed_auto_spacing(&mut p.props);
+    for b in doc.body.iter_mut() {
+        craft_wordmodel::walk::each_para_mut(Arc::make_mut(b), 0, &mut fix);
+    }
+    for part in doc.parts.values_mut() {
+        for b in part.blocks.iter_mut() {
+            craft_wordmodel::walk::each_para_mut(Arc::make_mut(b), 0, &mut fix);
+        }
+    }
 }
 
 /// Read a Word 6.0/95 file ([`word6`]): its main text, with its character and paragraph
