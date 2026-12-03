@@ -440,13 +440,18 @@ fn a_table_s_rows_place_it_from_their_left_edge() {
 /// A `sprmTDefTable` for `edges` with the given TC80s (tcgrf, then the four Brc80s top, left,
 /// bottom and right), one per cell.
 fn t_def_table_tcs(edges: &[i16], tcs: &[(u16, [[u8; 4]; 4])]) -> Vec<u8> {
+    t_def_table_tcs_wide(edges, &tcs.iter().map(|(grf, brcs)| (*grf, 0, *brcs)).collect::<Vec<_>>())
+}
+
+/// [`t_def_table_tcs`] with each TC80's wWidth too (in the unit its tcgrf's ftsWidth names).
+fn t_def_table_tcs_wide(edges: &[i16], tcs: &[(u16, u16, [[u8; 4]; 4])]) -> Vec<u8> {
     let mut body = vec![(edges.len() as u8).saturating_sub(1)];
     for e in edges {
         body.extend_from_slice(&e.to_le_bytes());
     }
-    for (grf, brcs) in tcs {
+    for (grf, width, brcs) in tcs {
         body.extend_from_slice(&grf.to_le_bytes());
-        body.extend_from_slice(&0u16.to_le_bytes()); // wWidth
+        body.extend_from_slice(&width.to_le_bytes());
         for b in brcs {
             body.extend_from_slice(b);
         }
@@ -483,4 +488,28 @@ fn a_cell_s_tc80_gives_its_borders_merges_and_alignment() {
         doc_of(text, vec![(0, in_table()), (6, row_end(t_def_table_tcs(&[0, 1440, 2880, 4320], &tcs))), (7, Vec::new())], Vec::new(), Vec::new());
     let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
     assert_eq!(t.rows[0].cells.iter().map(|c| c.span()).collect::<Vec<_>>(), [2, 1]);
+}
+
+/// A cell's TC80 gives its preferred width (ftsWidth 3: twips, 2: fiftieths of a percent), and an
+/// automatic one (ftsWidth 1) has none: an auto-fit table sizes that column from its contents, as
+/// Word does, instead of from the cell's edges.
+#[test]
+fn a_cell_s_tc80_gives_its_preferred_width() {
+    const FTS_AUTO: u16 = 1 << 9;
+    const FTS_PCT: u16 = 2 << 9;
+    const FTS_DXA: u16 = 3 << 9;
+    let tcs = [(FTS_DXA, 2000, [[0; 4]; 4]), (FTS_AUTO, 0, [[0; 4]; 4]), (FTS_PCT, 1250, [[0; 4]; 4])];
+    let text = "a\u{7}b\u{7}c\u{7}\u{7}tail\r";
+    let autofit = grpprl(&[(0x3615, &[1])]);
+    let doc = doc_of(
+        text,
+        vec![(0, in_table()), (6, row_end([t_def_table_tcs_wide(&[0, 1440, 4320, 5760], &tcs), autofit].concat())), (7, Vec::new())],
+        Vec::new(),
+        Vec::new(),
+    );
+    let t = doc.body.iter().find_map(|b| b.as_table()).expect("table");
+    let cells = &t.rows[0].cells;
+    assert_eq!(cells[0].props.width, Some(100.0), "2000 twips, not the 72 pt between its edges");
+    assert_eq!((cells[1].props.width, cells[1].props.width_pct), (None, None), "automatic");
+    assert_eq!((cells[2].props.width, cells[2].props.width_pct), (None, Some(25.0)));
 }

@@ -118,6 +118,8 @@ pub(crate) struct RowInfo {
     cell_margins: Vec<(u8, [Option<f32>; 4])>,
     /// Each cell's borders from its TC80, by (pre-merge) cell index.
     cell_borders: Vec<Borders>,
+    /// Each cell's preferred width from its TC80, by (pre-merge) cell index.
+    tc_widths: Vec<Option<TableWidth>>,
 }
 
 /// Read the table context out of a paragraph mark's PAPX grpprl.
@@ -198,6 +200,9 @@ struct Tc80 {
     horz_merge: u8,
     vmerge: VMerge,
     valign: Option<VAlign>,
+    /// The cell's preferred width (TC80.wWidth in TCGRF.ftsWidth's unit); `None` for automatic
+    /// (ftsAuto, ftsNil).
+    width: Option<TableWidth>,
 }
 
 /// A preferred table width.
@@ -501,6 +506,7 @@ fn apply_tcs(r: &mut RowInfo) {
         }
     }
     r.cell_borders = tcs.iter().map(|t| t.borders).collect();
+    r.tc_widths = tcs.iter().map(|t| t.width).collect();
 }
 
 /// A finished paragraph plus the bookkeeping the block assembly needs.
@@ -557,6 +563,13 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
             }
             if let Some((_, w)) = info.widths.iter().rfind(|(k, _)| *k == i) {
                 c.props.width = Some(*w);
+            } else if info.width_pcts.iter().all(|(k, _)| *k != i) {
+                // No sprmTCellWidth: the TC80's own, automatic ones staying so.
+                match info.tc_widths.get(usize::from(i)) {
+                    Some(Some(TableWidth::Points(w))) => c.props.width = Some(*w),
+                    Some(Some(TableWidth::Percent(p))) => c.props.width_pct = Some(*p),
+                    Some(None) | None => {}
+                }
             }
             if let Some((_, pct)) = info.width_pcts.iter().rfind(|(k, _)| *k == i) {
                 c.props.width_pct = Some(*pct);
@@ -668,9 +681,9 @@ pub(crate) fn assemble(paras: Vec<ParaOut>) -> Blocks {
             .map(|((cells, info), at)| {
                 let mapped = at.is_some();
                 let mut row = build_row(cells, &info, at.as_deref(), grid.len());
-                if mapped {
-                    // Each cell's preferred width is what its edges give it, as Word writes it to
-                    // a .docx: an auto-fit table starts from those widths.
+                if mapped && info.tc_widths.is_empty() {
+                    // Without TC80s, each cell's preferred width is what its edges give it, as
+                    // Word writes it to a .docx: an auto-fit table starts from those widths.
                     let mut col = row.props.grid_before as usize;
                     for c in row.cells.iter_mut() {
                         let span = c.props.span.max(1) as usize;
@@ -844,6 +857,14 @@ fn def_table_tcs(operand: &[u8]) -> Vec<Tc80> {
                 1 => Some(VAlign::Center),
                 2 => Some(VAlign::Bottom),
                 _ => None,
+            },
+            width: {
+                let w = f32::from(u16::from_le_bytes([tc[2], tc[3]]));
+                match (grf >> 9) & 7 {
+                    3 => Some(TableWidth::Points((w / 20.0).clamp(0.0, 1584.0))),
+                    2 => Some(TableWidth::Percent((w / 50.0).clamp(0.0, 100.0))),
+                    _ => None,
+                }
             },
         });
     }
