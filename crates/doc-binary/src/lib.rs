@@ -915,9 +915,7 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                         // Every anchor of a picture gets its own copy of the alt text; the
                         // copies are charged to the work budget (#3709).
                         let alt = if ctx.work.charge(p.alt.len() as u64, Cost::AltText) { p.alt.clone() } else { String::new() };
-                        let mut props = CharProps::default();
-                        ctx.revs.mark(&mut props, chpx, ctx.pieces.piece_prm(cp));
-                        pb.push('\u{FFFC}', props);
+                        pb.push('\u{FFFC}', anchor_props(ctx, cp));
                         pb.objects.push(InlineObject::Image {
                             media: p.key.clone(),
                             w: p.w,
@@ -1019,12 +1017,15 @@ fn object_cost(obj: &InlineObject) -> u64 {
     }
 }
 
-/// The properties of an object anchor at `cp`: only its revision marks, so a tracked
-/// insertion or deletion of a picture, note reference or field survives.
+/// The properties of an object anchor at `cp`: its revision marks, so a tracked insertion or
+/// deletion of a picture, note reference or field survives, and whether it is hidden.
 fn anchor_props(ctx: &WalkCtx<'_>, cp: u32) -> CharProps {
     let fc = ctx.pieces.fc_of_cp(cp).unwrap_or(0);
-    let mut props = CharProps::default();
-    ctx.revs.mark(&mut props, ctx.chpx_bins.chpx(ctx.word, fc), ctx.pieces.piece_prm(cp));
+    let chpx = ctx.chpx_bins.chpx(ctx.word, fc);
+    // Hidden text hides the object anchored in it: Word keeps a document's picture bullets in a
+    // hidden paragraph at its end (bookmark `_PictureBullets`), which it never shows.
+    let mut props = CharProps { hidden: char_props(chpx, ctx.fonts, &CharProps::default()).hidden, ..CharProps::default() };
+    ctx.revs.mark(&mut props, chpx, ctx.pieces.piece_prm(cp));
     props
 }
 

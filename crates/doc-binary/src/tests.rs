@@ -1728,6 +1728,43 @@ fn inline_png_picture() {
     assert_eq!(bytes.as_slice(), png.as_slice());
 }
 
+/// Hidden text hides the picture anchored in it: Word keeps a document's picture bullets in a
+/// hidden paragraph at its end (bookmark `_PictureBullets`), which it never shows. The object's
+/// run lost the anchor's formatting, so 22 of our 358 CVs drew a bullet picture after their text,
+/// some on a page of its own.
+#[test]
+fn a_picture_in_hidden_text_is_hidden() {
+    let text = "a\u{1}b\u{1}\r";
+    let ccp = text.chars().count() as u32;
+    let pic = |hidden: bool| {
+        let mut g = vec![(0x6A03u16, 0u32.to_le_bytes().to_vec())];
+        if hidden {
+            g.push((0x083C, vec![1]));
+        }
+        grpprl(&g.iter().map(|(op, v)| (*op, v.as_slice())).collect::<Vec<_>>())
+    };
+    let spec = StructSpec {
+        text,
+        data_stream: picf_with_png(16),
+        chpx_runs: vec![(0, Vec::new()), (1, pic(false)), (2, Vec::new()), (3, pic(true)), (4, Vec::new())],
+        ..structured_spec(text, ccp)
+    };
+    let doc = read(&struct_doc(&spec)).expect("opens");
+    let p0 = doc.body.first().and_then(|b| b.as_para()).expect("para");
+    // The runs at the two pictures (U+FFFC is three bytes; the runs cover the text in order).
+    let run_at = |byte: usize| {
+        let mut at = 0;
+        p0.runs.iter().find(|r| {
+            at += r.len;
+            at > byte
+        })
+    };
+    let anchors: Vec<usize> = p0.text.match_indices('\u{FFFC}').map(|(i, _)| i).collect();
+    assert_eq!(anchors.len(), 2);
+    assert_ne!(run_at(anchors[0]).expect("run").props.hidden, Some(true), "a visible picture stays visible");
+    assert_eq!(run_at(anchors[1]).expect("run").props.hidden, Some(true), "a picture in hidden text is hidden");
+}
+
 /// The D4 hostile-input fixture: notes, a field, a bookmark and a picture in one file.
 fn extras_doc() -> Vec<u8> {
     let png: Vec<u8> = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 8]].concat();
