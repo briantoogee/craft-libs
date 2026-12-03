@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
+use craft_wordmodel::connector::{HorizontalRule, ShapeExtra};
+use craft_wordmodel::fill::Fill;
+use craft_wordmodel::para::{Float, InlineObject, ShapeKind};
+use craft_wordmodel::props::{Align, Rgb};
+
 use crate::officeart;
 
 /// `PICF.cbHeader` — the fixed size of the PICF structure.
@@ -79,14 +84,63 @@ impl Default for Pictures {
     }
 }
 
-/// An inline picture: its media key, display size (points), crop fractions and alt text.
+/// An inline picture: what it shows, its display size (points), crop fractions and alt text.
 #[derive(Clone, Debug)]
 pub(crate) struct Inline {
-    pub(crate) key: String,
+    pub(crate) look: Look,
     pub(crate) w: f32,
     pub(crate) h: f32,
     pub(crate) crop: [f32; 4],
     pub(crate) alt: String,
+}
+
+/// What an inline picture shows.
+#[derive(Clone, Debug)]
+pub(crate) enum Look {
+    /// A picture, by its media key.
+    Picture(String),
+    /// A horizontal rule stored as a shape with no picture (Word's Horizontal Line): drawn
+    /// across its share of its line, which it takes for itself.
+    Rule { rule: HorizontalRule, fill: Option<Rgb>, stroke: Option<Rgb> },
+    /// A shape stored with no picture that isn't a rule (a picture frame whose picture isn't in
+    /// the file): it keeps its place in the line and shows nothing.
+    Blank,
+}
+
+impl Inline {
+    /// The media key of a picture; `None` for a shape with no picture.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> Option<&String> {
+        match &self.look {
+            Look::Picture(key) => Some(key),
+            Look::Rule { .. } | Look::Blank => None,
+        }
+    }
+
+    /// The model object of this picture, with its anchor's `alt` text.
+    pub(crate) fn object(&self, alt: String) -> InlineObject {
+        let (w, h) = (self.w, self.h);
+        let shape = |fill: Option<Rgb>, stroke: Option<Rgb>, extra: ShapeExtra| InlineObject::Shape {
+            kind: ShapeKind::Rectangle,
+            w,
+            h,
+            fill: fill.map(Fill::solid),
+            stroke,
+            stroke_width: 0.75,
+            float: Float::default(),
+            story: None,
+            freeform: None,
+            effects: Default::default(),
+            extra,
+        };
+        match &self.look {
+            Look::Picture(media) => {
+                InlineObject::Image { media: media.clone(), w, h, alt, float: Float::default(), crop: self.crop, fx: Default::default(), ole: None }
+            }
+            Look::Rule { rule, fill, stroke } => shape(*fill, *stroke, ShapeExtra { hr: Some(*rule), ..Default::default() }),
+            Look::Blank => shape(None, None, ShapeExtra::default()),
+        }
+    }
 }
 
 impl Pictures {
@@ -121,9 +175,16 @@ impl Pictures {
             Found::Range(pic) => {
                 let bytes = data.get(pic.range.clone()).filter(|b| b.len() <= room)?.to_vec();
                 let key = self.insert(bytes, pic.ext, false)?;
-                Some(Inline { key, w: pic.w, h: pic.h, crop: [0.0; 4], alt: String::new() })
+                Some(Inline { look: Look::Picture(key), w: pic.w, h: pic.h, crop: [0.0; 4], alt: String::new() })
             }
-            Found::Shape { w, h, key, props } => Some(Inline { key: key?, w, h, crop: props.crop, alt: props.alt }),
+            Found::Shape { w, h, key, props } => {
+                let look = match key {
+                    Some(key) => Look::Picture(key),
+                    None if props.horiz_rule => Look::Rule { rule: rule_of(&props), fill: rule_fill(&props), stroke: rule_stroke(&props) },
+                    None => Look::Blank,
+                };
+                Some(Inline { look, w, h, crop: props.crop, alt: props.alt })
+            }
         }
     }
 
@@ -193,7 +254,13 @@ struct Located {
 /// `OfficeArtInlineSpContainer` (Word 97 and later) whose BLIP is decoded.
 enum Found {
     Range(Located),
-    Shape { w: f32, h: f32, key: Option<String>, props: officeart::Props },
+    /// A shape: `key` is its decoded picture, `None` for a shape stored with no picture.
+    Shape {
+        w: f32,
+        h: f32,
+        key: Option<String>,
+        props: officeart::Props,
+    },
 }
 
 /// `PICF.mfpf.mm` values of pictures stored as a shape (`MM_SHAPE`) or a shape with a file
@@ -240,15 +307,42 @@ fn locate(data: &[u8], fc_pic: u32, pics: &mut Pictures) -> Option<Found> {
 
 /// An `OfficeArtInlineSpContainer`: the picture shape, then the `OfficeArtFBSE` records its
 /// `pib` indexes (BLIPs embedded, or at `foDelay` in the Data stream). The BLIP is decoded
-/// once per record, however many pictures (and FBSE sizes) name it.
+/// once per record, however many pictures (and FBSE sizes) name it. A shape stored with no
+/// FBSE at all (a horizontal rule, a picture frame whose picture isn't in the file) has no
+/// picture (`None`); one whose picture can't be decoded is `None` too, and dropped.
 fn inline_shape(buf: &[u8], data: &[u8], pics: &mut Pictures) -> Option<(Option<String>, officeart::Props)> {
     let mut budget = 10_000usize;
     let recs = officeart::children(buf, &mut budget);
     let sp = recs.iter().find(|r| r.typ == officeart::rt::SP_CONTAINER).map(|r| officeart::shape(r.body, &mut budget))?;
     let fbses: Vec<&[u8]> = recs.iter().filter(|r| r.typ == officeart::rt::FBSE).map(|r| r.body).collect();
+    if fbses.is_empty() {
+        return Some((None, sp.props));
+    }
     let fbse = sp.props.pib.and_then(|p| fbses.get((p as usize).checked_sub(1)?)).or(fbses.first())?;
-    let key = pics.decode_bse(fbse, data);
-    Some((key, sp.props))
+    let key = pics.decode_bse(fbse, data)?;
+    Some((Some(key), sp.props))
+}
+
+/// A horizontal rule's width and place on its line: `pctHR` tenths of a percent of the line, or
+/// its own width without one; `alignHR` places a shorter one.
+fn rule_of(p: &officeart::Props) -> HorizontalRule {
+    let pct = p.pct_hr.map_or(0.0, |t| (t as f32 / 10.0).min(100.0));
+    let align = match p.align_hr {
+        Some(1) => Align::Center,
+        Some(2) => Align::Right,
+        _ => Align::Left,
+    };
+    HorizontalRule { pct, align, standard: p.standard_hr }
+}
+
+/// A rule's fill: its fill colour (Word's grey without one) unless it is unfilled.
+fn rule_fill(p: &officeart::Props) -> Option<Rgb> {
+    (p.filled != Some(false)).then(|| p.fill_color.unwrap_or(Rgb(0xA0, 0xA0, 0xA0)))
+}
+
+/// A rule's outline: only when it has one.
+fn rule_stroke(p: &officeart::Props) -> Option<Rgb> {
+    (p.line == Some(true)).then(|| p.line_color.unwrap_or(Rgb::BLACK))
 }
 
 /// Offset of the first embedded raster image inside the payload, skipping the small

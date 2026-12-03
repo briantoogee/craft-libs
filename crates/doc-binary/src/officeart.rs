@@ -342,6 +342,15 @@ pub(crate) struct Props {
     /// `fLayoutInCell` of the Group Shape Boolean Properties, when its use bit is set: Layout in
     /// table cell (None = the default, on).
     pub(crate) layout_in_cell: Option<bool>,
+    /// `fHorizRule` of the Group Shape Boolean Properties: the shape is a horizontal rule (Word's
+    /// Horizontal Line, a web page's `<hr>`).
+    pub(crate) horiz_rule: bool,
+    /// `fStandardHR`: the rule has Word's standard (shaded) look.
+    pub(crate) standard_hr: bool,
+    /// `pctHR`: a rule's width in tenths of a percent of its line.
+    pub(crate) pct_hr: Option<u32>,
+    /// `alignHR`: where a rule narrower than its line sits (0 left, 1 centre, 2 right).
+    pub(crate) align_hr: Option<u32>,
     /// `wzDescription`: the alternative text.
     pub(crate) alt: String,
 }
@@ -394,9 +403,18 @@ impl Props {
                 0x0390 => self.posrelh = Some(op),
                 0x0391 => self.posv = Some(op),
                 0x0392 => self.posrelv = Some(op),
-                // Group Shape Boolean Properties: fLayoutInCell (bit 15) is valid when
-                // fUsefLayoutInCell (bit 31) is set.
-                0x03BF if op & (1 << 31) != 0 => self.layout_in_cell = Some(op & (1 << 15) != 0),
+                0x0393 => self.pct_hr = Some(op),
+                0x0394 => self.align_hr = Some(op),
+                0x03BF => {
+                    // Group Shape Boolean Properties: each flag is valid when its use bit, 16
+                    // higher, is set. fLayoutInCell is bit 15, fStandardHR 13, fHorizRule 11.
+                    let flag = |bit: u32| (op & (1 << (bit + 16)) != 0).then_some(op & (1 << bit) != 0);
+                    if let Some(v) = flag(15) {
+                        self.layout_in_cell = Some(v);
+                    }
+                    self.horiz_rule = flag(11).unwrap_or(self.horiz_rule);
+                    self.standard_hr = flag(13).unwrap_or(self.standard_hr);
+                }
                 _ => {}
             }
         }

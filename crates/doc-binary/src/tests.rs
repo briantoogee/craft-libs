@@ -2135,7 +2135,7 @@ fn picture_bytes_are_capped_per_document() {
     pics.limit = 1000;
     let first = pics.get(&data, 0).cloned().expect("first fits");
     // Same location again: no new bytes.
-    assert_eq!(pics.get(&data, 0).map(|p| p.key.clone()), Some(first.key.clone()));
+    assert_eq!(pics.get(&data, 0).and_then(|p| p.key().cloned()), first.key().cloned());
     // A second distinct picture would exceed the cap.
     assert!(pics.get(&data, a.len() as u32).is_none());
     assert_eq!(pics.media.len(), 1);
@@ -2156,7 +2156,7 @@ fn rejected_inline_pictures_are_not_read_again() {
     // The rejected picture took nothing off the cap, and anchors sharing a picture share it.
     let at = big.len() as u32;
     let fits = pics.get(&data, at).cloned().expect("fits");
-    assert_eq!(pics.get(&data, at).map(|p| p.key.clone()), Some(fits.key));
+    assert_eq!(pics.get(&data, at).and_then(|p| p.key().cloned()), fits.key().cloned());
     assert_eq!(pics.media.len(), 1);
     // Filling the cap exactly works; after that, a place never tried before isn't read.
     let rest = picf_with_png(700);

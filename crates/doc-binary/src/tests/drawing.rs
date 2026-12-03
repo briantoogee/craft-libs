@@ -128,6 +128,55 @@ fn inline_officeart_picture_with_crop_and_alt_text() {
     assert_eq!(doc.media.get(media).map(|b| b.as_slice()), Some(png.as_slice()));
 }
 
+/// A PICF for an inline OfficeArt shape (`MM_SHAPE`) of goal size `dxa` × `dya` twips at `mx`
+/// and `my` thousandths.
+fn picf_shape_sized(dxa: i16, dya: i16, mx: u16, my: u16, rest: &[u8]) -> Vec<u8> {
+    let mut picf = picf_shape(rest);
+    picf[28..30].copy_from_slice(&dxa.to_le_bytes());
+    picf[30..32].copy_from_slice(&dya.to_le_bytes());
+    picf[32..34].copy_from_slice(&mx.to_le_bytes());
+    picf[34..36].copy_from_slice(&my.to_le_bytes());
+    picf
+}
+
+/// The first paragraph's first object, of a body with one inline picture whose PICF is `data`.
+fn inline_object(data: Vec<u8>) -> InlineObject {
+    let text = "\u{1}\r";
+    let ccp = text.chars().count() as u32;
+    let spec = StructSpec { text, data_stream: data, chpx_runs: vec![(0, grpprl(&[(0x6A03, &0u32.to_le_bytes())]))], ..structured_spec(text, ccp) };
+    let doc = read(&struct_doc(&spec)).expect("opens");
+    let p0 = doc.body.first().and_then(|b| b.as_para()).expect("para");
+    p0.objects.first().cloned().unwrap_or_else(|| panic!("the picture was dropped: {:?}", p0.text))
+}
+
+/// Word's Horizontal Line is an inline picture holding a shape and no picture (no FBSE), flagged
+/// fHorizRule: it is read as a horizontal rule of the PICF's size, which takes its whole line. A
+/// picture frame whose picture isn't in the file keeps its place, drawing nothing. Both were
+/// dropped, so a rule at the end of a header's last line took no line and the body started a
+/// line too high on every page.
+#[test]
+fn an_inline_shape_with_no_picture_keeps_its_place() {
+    use craft_wordmodel::connector::HorizontalRule;
+    use craft_wordmodel::props::Align;
+    // A rule: grey, no outline, centred, Word's standard look; 1000 × 500 twips at 972 % × 6 %.
+    let rule = sp(&[fsp(1, 1025, 0xA00), fopt(&[(0x0181, 0x00A0_A0A0), (0x01FF, 0x0008_0000), (0x0394, 1), (0x03BF, 0x2800_2800)], &[])]);
+    let InlineObject::Shape { kind, w, h, fill, stroke, extra, float, .. } = inline_object(picf_shape_sized(1000, 500, 9720, 60, &rule)) else {
+        panic!("not a shape")
+    };
+    assert_eq!((kind, w, h), (ShapeKind::Rectangle, 486.0, 1.5));
+    assert_eq!(extra.hr, Some(HorizontalRule { pct: 0.0, align: Align::Center, standard: true }));
+    assert_eq!((fill, stroke), (Some(Fill::solid(Rgb(0xA0, 0xA0, 0xA0))), None));
+    assert_eq!(float.wrap, Wrap::Inline);
+    // A share of its line: pctHR in tenths of a percent.
+    let half = sp(&[fsp(1, 1025, 0xA00), fopt(&[(0x0393, 500), (0x03BF, 0x0800_0800)], &[])]);
+    let InlineObject::Shape { extra, .. } = inline_object(picf_shape_sized(1000, 500, 9720, 60, &half)) else { panic!("not a shape") };
+    assert_eq!(extra.hr.map(|r| (r.pct, r.align)), Some((50.0, Align::Left)));
+    // A picture frame with no picture: its size, nothing drawn.
+    let frame = sp(&[fsp(75, 1025, 0xA00), fopt(&[], &[])]);
+    let InlineObject::Shape { w, h, fill, stroke, extra, .. } = inline_object(picf_shape(&frame)) else { panic!("not a shape") };
+    assert_eq!((w, h, fill, stroke, extra.hr), (72.0, 36.0, None, None, None));
+}
+
 #[test]
 fn floating_picture_from_the_blip_store_keeps_position_and_wrap() {
     let png = tiny_png();

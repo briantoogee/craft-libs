@@ -916,16 +916,7 @@ fn walk<'a>(ctx: &WalkCtx<'a>, cp_start: u32, cp_end: u32, pics: &mut media::Pic
                         // copies are charged to the work budget (#3709).
                         let alt = if ctx.work.charge(p.alt.len() as u64, Cost::AltText) { p.alt.clone() } else { String::new() };
                         pb.push('\u{FFFC}', anchor_props(ctx, cp));
-                        pb.objects.push(InlineObject::Image {
-                            media: p.key.clone(),
-                            w: p.w,
-                            h: p.h,
-                            alt,
-                            float: Default::default(),
-                            crop: p.crop,
-                            fx: Default::default(),
-                            ole: None,
-                        });
+                        pb.objects.push(p.object(alt));
                     }
                     None => pics.dropped(cp),
                 }
