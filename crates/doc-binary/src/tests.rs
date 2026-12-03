@@ -780,6 +780,26 @@ fn spacing_scale_kerning_position_and_superscript_are_read() {
     assert_eq!(resolved.spacing, 0.5, "the style's spacing where the run sets none");
 }
 
+/// A run's character style (sprmCIstd) is part of the "style" a toggle refers to: bold set to
+/// the opposite of the style's (0x81) on text whose character style is bold is not bold, as Word
+/// shows it. The run names its character style.
+#[test]
+fn a_toggle_is_the_opposite_of_the_paragraph_and_character_styles_together() {
+    let spec = RichSpec {
+        text: "ab\r",
+        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), Vec::new()), (2, 0x0FFF, "Strong", Vec::new(), grpprl(&[(0x0835, &[1])]))],
+        fonts: vec!["Times New Roman"],
+        chpx_runs: vec![(0, grpprl(&[(0x4A30, &1u16.to_le_bytes()), (0x0835, &[0x81])])), (1, grpprl(&[(0x4A30, &1u16.to_le_bytes())]))],
+        papx_entries: vec![(0, 0, Vec::new())],
+    };
+    let doc = read(&rich_doc(&spec)).expect("opens");
+    let p = para0(&doc);
+    let bold = |i: usize| p.runs.get(i).map(|r| doc.styles.resolve_char(p.props.style.as_deref(), &r.props).bold);
+    assert_eq!(bold(0), Some(false), "the opposite of Strong's bold");
+    assert_eq!(bold(1), Some(true), "Strong's bold");
+    assert!(p.runs.iter().all(|r| r.props.style.as_deref() == Some("Strong")), "{:?}", p.runs);
+}
+
 #[test]
 fn font_and_size_from_style_and_direct() {
     let spec = RichSpec {

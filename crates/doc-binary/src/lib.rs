@@ -1029,6 +1029,35 @@ fn anchor_props(ctx: &WalkCtx<'_>, cp: u32) -> CharProps {
     props
 }
 
+/// What a run's CHPX applies over: the paragraph style's character properties and, over them,
+/// those of the run's character style (`sprmCIstd`), which the run then names. A toggle such as
+/// bold set to "the opposite of the style" (0x81) is the opposite of both together ([MS-DOC]
+/// ToggleOperand), as Word and LibreOffice read it.
+fn run_base(ctx: &WalkCtx<'_>, grpprl: &[u8], style: Option<&str>) -> CharProps {
+    let mut base = style.and_then(|id| ctx.sheet.get(id)).map(|sty| sty.chr.clone()).unwrap_or_default();
+    if let Some(cs) = char_style(ctx, grpprl) {
+        base.overlay(&cs.chr);
+        base.style = Some(cs.id.clone());
+    }
+    base
+}
+
+/// The character style a CHPX names with `sprmCIstd`; not Default Paragraph Font (istd 10),
+/// which adds nothing.
+fn char_style<'a>(ctx: &WalkCtx<'a>, grpprl: &[u8]) -> Option<&'a craft_wordmodel::styles::Style> {
+    let istd = sprm::iter(grpprl).filter(|p| p.op == C_ISTD).last().and_then(|p| p.operand.get(..2)).map(|b| u16::from_le_bytes([b[0], b[1]]))?;
+    if istd == ISTD_DEFAULT_PARAGRAPH_FONT {
+        return None;
+    }
+    let raw = ctx.raw_styles.get(usize::from(istd)).filter(|s| s.stk == 2 && !s.name.is_empty())?;
+    ctx.sheet.get(&fmt::style_id(&raw.name)).filter(|s| s.kind == craft_wordmodel::styles::StyleKind::Character)
+}
+
+/// `sprmCIstd`: the run's character style.
+const C_ISTD: u16 = 0x4A30;
+/// The fixed index of Default Paragraph Font, the base of every character style.
+const ISTD_DEFAULT_PARAGRAPH_FONT: u16 = 10;
+
 /// Emit a finished field: HYPERLINK keeps its result text as a linked run; every other
 /// field becomes one inline object with its cached result.
 ///
@@ -1127,14 +1156,7 @@ fn push_formatted<'a>(pb: &mut ParaBuild, cp: u32, c: char, ctx: &WalkCtx<'a>, f
     let style = pb.props.style.as_deref();
     let hit = st.memo.as_ref().is_some_and(|m| std::ptr::eq(m.chpx, grpprl) && m.prm == prm && m.style.as_deref() == style);
     if !hit {
-        let default;
-        let base = match style.and_then(|id| ctx.sheet.get(id)) {
-            Some(sty) => &sty.chr,
-            None => {
-                default = CharProps::default();
-                &default
-            }
-        };
+        let base = &run_base(ctx, grpprl, style);
         let mut props = char_props(grpprl, ctx.fonts, base);
         let piece_prm = ctx.pieces.piece_prm(cp);
         apply_prm(&mut props, piece_prm, ctx.fonts, base, ctx.work);
