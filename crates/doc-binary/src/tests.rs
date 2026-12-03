@@ -746,6 +746,40 @@ fn character_formatting_applied() {
     assert!(p.runs.first().is_some_and(|r| r.props.bold.is_none()));
 }
 
+/// Character spacing, horizontal scale, kerning, raised or lowered text, and superscript are
+/// read: Word 97-2003 CVs condense or expand whole styles and paragraphs by a fraction of a
+/// point, and dropping it rewrapped every line. sprmCHpsPos is a raise in half-points, not
+/// superscript (that is sprmCIss).
+#[test]
+fn spacing_scale_kerning_position_and_superscript_are_read() {
+    use craft_wordmodel::props::VertAlign;
+    let spec = RichSpec {
+        text: "abcde\r",
+        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), grpprl(&[(0x8840, &10i16.to_le_bytes())]))],
+        fonts: vec!["Times New Roman"],
+        chpx_runs: vec![
+            (0, grpprl(&[(0x8840, &(-2i16).to_le_bytes())])),
+            (1, grpprl(&[(0x4852, &80u16.to_le_bytes())])),
+            (2, grpprl(&[(0x484B, &24u16.to_le_bytes())])),
+            (3, grpprl(&[(0x4845, &6i16.to_le_bytes())])),
+            (4, grpprl(&[(0x2A48, &[1])])),
+        ],
+        papx_entries: vec![(0, 0, Vec::new())],
+    };
+    let doc = read(&rich_doc(&spec)).expect("opens");
+    assert_eq!(doc.styles.get("Normal").and_then(|s| s.chr.spacing), Some(0.5), "a style expands its text");
+    let p = para0(&doc);
+    let run = |i: usize| p.runs.get(i).map(|r| r.props.clone()).unwrap_or_default();
+    assert_eq!(run(0).spacing, Some(-0.1), "condensed by 2 twips");
+    assert_eq!(run(1).scale, Some(80.0));
+    assert_eq!(run(2).kern, Some(12.0), "kerning from 12 pt");
+    assert_eq!((run(3).position, run(3).vert_align), (Some(3.0), None), "raised 3 pt, not made superscript");
+    assert_eq!(run(4).vert_align, Some(VertAlign::Superscript));
+    assert!(run(4).position.is_none());
+    let resolved = doc.styles.resolve_char(p.props.style.as_deref(), &run(1));
+    assert_eq!(resolved.spacing, 0.5, "the style's spacing where the run sets none");
+}
+
 #[test]
 fn font_and_size_from_style_and_direct() {
     let spec = RichSpec {

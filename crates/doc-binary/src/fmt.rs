@@ -20,7 +20,16 @@ const C_KUL: u16 = 0x2A3E; // underline style (Kul)
 const C_ICO: u16 = 0x2A42; // palette colour
 const C_CR: u16 = 0x6870; // explicit COLORREF
 const C_HPS: u16 = 0x4A43; // half-points
-const C_HPS_POS: u16 = 0x4845; // super/subscript by half-points
+/// `sprmCHpsPos`: raised (+) or lowered (-) text, in half-points (Font > Advanced > Position).
+const C_HPS_POS: u16 = 0x4845;
+/// `sprmCIss`: superscript (1) or subscript (2).
+const C_ISS: u16 = 0x2A48;
+/// `sprmCDxaSpace`: character spacing, expanded (+) or condensed (-), in twips.
+const C_DXA_SPACE: u16 = 0x8840;
+/// `sprmCCharScale`: horizontal scale, percent.
+const C_CHAR_SCALE: u16 = 0x4852;
+/// `sprmCHpsKern`: kerning for text at or above this size, in half-points (0: none).
+const C_HPS_KERN: u16 = 0x484B;
 const C_FTC0: u16 = 0x4A4F; // font index (ASCII)
 const C_FTC1: u16 = 0x4A50; // East Asian font index (sprmCRgFtc1)
 const C_FTC_BI: u16 = 0x4A5E; // complex-script font index (sprmCFtcBi)
@@ -282,11 +291,29 @@ pub(crate) fn apply_char(p: &mut CharProps, prl: &Prl, base: &CharProps, fonts: 
         }
         C_HPS_POS => {
             if let Some(pos) = s16_of(prl) {
-                p.vert_align = Some(match pos {
-                    pos if pos > 0 => VertAlign::Superscript,
-                    pos if pos < 0 => VertAlign::Subscript,
-                    _ => VertAlign::Baseline,
-                });
+                p.position = Some((f32::from(pos) / 2.0).clamp(-1584.0, 1584.0));
+            }
+        }
+        C_ISS => {
+            p.vert_align = Some(match prl.operand.first().copied().unwrap_or(0) {
+                1 => VertAlign::Superscript,
+                2 => VertAlign::Subscript,
+                _ => VertAlign::Baseline,
+            });
+        }
+        C_DXA_SPACE => {
+            if let Some(tw) = s16_of(prl) {
+                p.spacing = Some((f32::from(tw) / 20.0).clamp(-1584.0, 1584.0));
+            }
+        }
+        C_CHAR_SCALE => {
+            if let Some(pct) = u16_of(prl) {
+                p.scale = Some(f32::from(pct).clamp(1.0, 600.0));
+            }
+        }
+        C_HPS_KERN => {
+            if let Some(hps) = u16_of(prl) {
+                p.kern = Some((f32::from(hps) / 2.0).min(1638.0));
             }
         }
         C_FTC0 => {
